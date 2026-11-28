@@ -358,3 +358,17 @@ func TestSplitHostPortIPv6(t *testing.T) {
 		t.Fatalf("joinHostPort = %q", got)
 	}
 }
+
+func TestSplitHostPortRejectsEmptyHost(t *testing.T) {
+	for _, bad := range []string{":443", " :443", "[]:443", "[ ]:443"} {
+		if h, port, err := splitHostPort(bad); err == nil {
+			t.Errorf("splitHostPort(%q) = (%q, %d, nil), want error", bad, h, port)
+		}
+	}
+	for _, ep := range []string{":48200", "[]:48200"} {
+		tomlDoc := "[server]\nendpoint = \"" + ep + "\"\n[crypto]\nstatic_private = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n"
+		if p, err := ParseWisteriaTOML(tomlDoc); err == nil {
+			t.Errorf("ParseWisteriaTOML(endpoint=%q) succeeded with Host=%q Port=%d, want error", ep, p.Host, p.Port)
+		}
+	}
+}

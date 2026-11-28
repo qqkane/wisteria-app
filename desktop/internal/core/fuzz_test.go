@@ -122,6 +122,8 @@ func FuzzParseWisteriaTOML(f *testing.F) {
 	f.Add("[server]\nendpoint = \"127.0.0.1:48200\"\n[crypto]\nstatic_private = \"" + key + "\"\nserver_static_public = \"" + key + "\"\n")
 	f.Add("[[servers]]\nendpoint = \"127.0.0.1:443\"\npublic_key = \"" + key + "\"\ntransport = \"tls\"\ntls_sni = \"localhost\"\ntls_insecure = true\n[crypto]\nstatic_private = \"" + key + "\"\n[obfuscation]\nmin_pad = 64\nmax_pad = 1448\n")
 	f.Add("[server]\nendpoint = \"bad-endpoint\"\n[crypto]\nstatic_private = \"" + key + "\"\n")
+	f.Add("[server]\nendpoint = \":443\"\n[crypto]\nstatic_private = \"" + key + "\"\n")
+	f.Add("[server]\nendpoint = \"[]:443\"\n[crypto]\nstatic_private = \"" + key + "\"\n")
 	f.Add("[[[broken toml")
 
 	f.Fuzz(func(t *testing.T, text string) {

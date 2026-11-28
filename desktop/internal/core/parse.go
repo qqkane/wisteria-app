@@ -202,7 +202,7 @@ func parseVMess(p Profile, userinfo, rest string) (Profile, error) {
 		return Profile{}, fmt.Errorf("vmess: JSON: %v", err)
 	}
 	port, err := v.Port.Int64()
-	if err != nil || port <= 0 {
+	if err != nil || port <= 0 || port > 65535 {
 		return Profile{}, fmt.Errorf("vmess: некорректный порт %q", v.Port.String())
 	}
 	p.Type = TVMess
@@ -584,6 +584,10 @@ func splitHostPort(s string) (string, int, error) {
 		return "", 0, fmt.Errorf("пустой host:port")
 	}
 	if host, portStr, err := net.SplitHostPort(s); err == nil {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return "", 0, fmt.Errorf("пустой host в %q", s)
+		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 1 || port > 65535 {
 			return "", 0, fmt.Errorf("некорректный порт %q", portStr)
