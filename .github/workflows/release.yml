@@ -138,7 +138,7 @@ jobs:
         working-directory: desktop
         run: |
           for fn in FuzzParseLinkAll FuzzParseSubscriptionBody FuzzParseWisteriaBundle FuzzParseWisteriaTOML; do
-            go test -run='^$' -fuzz="^${fn}$" -fuzztime=5s ./internal/core
+            go test -run='^$' -fuzz="^${fn}$" -fuzztime=5s -fuzzminimizetime=0 ./internal/core
           done
 
       - name: service e2e
