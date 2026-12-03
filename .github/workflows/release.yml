@@ -32,6 +32,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Assert desktop version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: desktop
+        run: |
+          av=$(sed -n 's/.*const appVersion = "\([^"]*\)".*/\1/p' app.go)
+          wv=$(sed -n 's/.*"productVersion": "\([^"]*\)".*/\1/p' wails.json)
+          echo "appVersion=$av productVersion=$wv tag=${GITHUB_REF_NAME}"
+          test "v$av" = "${GITHUB_REF_NAME}" || { echo "::error::appVersion v$av != tag ${GITHUB_REF_NAME}"; exit 1; }
+          test "$wv" = "$av" || { echo "::error::wails.json productVersion $wv != appVersion $av"; exit 1; }
+
       # The wisteria core sources (wisteria-client) live in the protocol
       # repo; the bundle ships the built core next to the shell.
       - name: checkout wisteria protocol repo

@@ -18,6 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A tag must ship an APK that reports the same version: versionCode /
+      # versionName are what the in-app updater compares, and v2.1.1 shipped
+      # a "2.0.4" APK because nothing checked.
+      - name: Assert gradle version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          vn=$(grep -oP 'versionName\s*"\K[^"]+' android/app/build.gradle)
+          echo "gradle versionName=$vn tag=${GITHUB_REF_NAME}"
+          test "v$vn" = "${GITHUB_REF_NAME}" || { echo "::error::versionName v$vn != tag ${GITHUB_REF_NAME}"; exit 1; }
+
       # The Go engine lives in the private protocol repo; the AAR is built
       # from its checkout, never committed to this repo. The same bind
       # carries the embedded sing-box core (BoxStart facade) — a mobile app
