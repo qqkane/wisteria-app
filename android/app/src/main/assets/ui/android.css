@@ -160,15 +160,19 @@ html.platform-android .app-content { overflow-x: hidden; }
   body.ab-modal #android-bottom { transform: translateY(110%); }
 
   /* quick links at the top of the settings view (Логи / Диагностика) —
-     theme vars keep them readable on light themes like Arctic */
-  #ab-sec-grid { display: flex; gap: 10px; width: 100%; margin: 0 0 18px; }
+     theme vars keep them readable on light themes like Arctic. Two fixed
+     columns (not flex:1 items) so a long Russian label cannot stretch the
+     row past the viewport. */
+  html.platform-android .settings-head-row { margin-bottom: 10px; }
+  #ab-sec-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; margin: 0 0 16px; }
   .ab-sec-card {
-    flex: 1; display: flex; align-items: center; gap: 12px;
-    padding: 15px 16px; border: 1px solid var(--border); border-radius: 16px;
+    display: flex; align-items: center; gap: 10px; min-width: 0;
+    padding: 14px 14px; border: 1px solid var(--border); border-radius: 16px;
     background: var(--card); backdrop-filter: blur(20px);
-    color: var(--fg); font-family: inherit; font-size: 14.5px; font-weight: 600;
+    color: var(--fg); font-family: inherit; font-size: 14px; font-weight: 600;
     cursor: pointer; text-align: left; transition: border-color .2s, background .2s;
   }
+  .ab-sec-card > span:not(.ab-chev) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ab-sec-card svg { width: 18px; height: 18px; flex-shrink: 0; color: var(--accent); }
   .ab-sec-card:active { border-color: rgba(var(--accent-rgb), .45); background: rgba(var(--accent-rgb), .1); }
   .ab-chev { margin-left: auto; opacity: 0.45; display: flex; }
@@ -238,7 +242,12 @@ html.platform-android .app-content { overflow-x: hidden; }
   .servers-grid { grid-template-columns: 1fr; }
   .sub-head { flex-wrap: wrap; }
 
-  .set-tabs { overflow-x: auto; scrollbar-width: none; }
+  /* Three visible tabs (conn/cores are desktop-only) in ONE row: a wrapping
+     flex box put «Маршрутизация» on a second line the moment the Russian
+     labels made the row too wide. Equal tracks + ellipsis keep all three
+     on screen at 360 dp. */
+  .set-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; overflow: visible; }
+  .set-tab { padding: 9px 6px; font-size: 12.5px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .modal-content { width: 94vw; max-width: 94vw; max-height: 88vh; overflow-y: auto; }
   .input-row { flex-wrap: wrap; }
   .settings-title { font-size: 20px; }
@@ -253,10 +262,22 @@ html.platform-android .traffic-card {
   background: var(--card); border: 1px solid var(--border); border-radius: 14px;
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
 }
-html.platform-android .traffic-card .tr-item { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); }
-html.platform-android .traffic-card .tr-item svg { width: 14px; height: 14px; color: var(--accent); }
+html.platform-android .traffic-card .tr-item { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+html.platform-android .traffic-card .tr-item svg { width: 14px; height: 14px; flex: 0 0 14px; color: var(--accent); }
 html.platform-android .traffic-card .tr-item b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
-html.platform-android .traffic-card .tr-total { margin-left: auto; font-size: 11.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace; }
+/* The session totals are a full-width second line, right-aligned: as a
+   third auto-margin item they wrapped into a lonely left-indented row in
+   Russian and looked detached from the two rate items above. */
+html.platform-android .traffic-card .tr-total {
+  flex: 1 0 100%; margin-left: 0; text-align: right;
+  font-size: 11.5px; color: var(--muted); font-family: 'JetBrains Mono', monospace;
+}
+
+/* Fixed-height stat values keep the uptime/IP cards on one baseline: the
+   IP used to carry an inline line-height that made its card taller than
+   its neighbour. */
+html.platform-android .stat-value { min-height: 28px; line-height: 1.4; display: flex; align-items: center; justify-content: center; gap: 2px; }
+html.platform-android .stat-value.stat-ip { font-size: 13px; overflow-wrap: anywhere; }
 
 /* The IP card is only a control while a session is up. */
 html.platform-android .stat-card.stat-click { cursor: pointer; }

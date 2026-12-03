@@ -35,8 +35,14 @@ class AndroidStore(private val context: Context) {
         fun epochIso(seconds: Long): String = ISO.get()!!.format(Date(seconds * 1000))
         fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
 
+        // New installs follow the phone's language: a hardcoded "ru" made
+        // every English-locale device open in Russian. Existing installs
+        // keep their stored value.
+        fun systemLanguage(): String =
+            if (java.util.Locale.getDefault().language.equals("ru", ignoreCase = true)) "ru" else "en"
+
         val DEFAULT_SETTINGS = JSONObject(
-            """{"language":"ru","theme":"lilac","local_port":2080,"http_port":2081,
+            """{"language":"${systemLanguage()}","theme":"lilac","local_port":2080,"http_port":2081,
                "sys_proxy":false,"bridge_enabled":false,"auto_connect":"",
                "wisteria_core":"","singbox_core":"","start_minimized":false,
                "confirm_exit":false,"check_ext_ip":true,"auto_ping_sec":0,

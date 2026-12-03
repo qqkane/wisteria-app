@@ -116,7 +116,7 @@ const I18N = {
     "set.updCheck": "Проверять обновления при запуске", "set.updNote": "приложение и ядра sing-box / xray",
     "set.appVersion": "Версия приложения",
     "set.checkUpd": "Проверить обновления", "set.updAvail": "Доступна версия",
-    "set.updApply": "Скачать и установить", "set.updRestart": "Перезапустить приложение",
+    "set.updApply": "Открыть страницу релиза", "set.updRestart": "Перезапустить приложение",
     "set.updCore": "Обновить",
     "toast.coreDl": "Скачивание…",
     "toast.updNone": "актуальная версия",
@@ -129,6 +129,7 @@ const I18N = {
     "logs.title": "Логи", "logs.follow": "Автопрокрутка", "logs.clear": "Очистить",
     "logs.copy": "Скопировать", "logs.copied": "Логи скопированы ({n} строк)",
     "logs.copyFail": "Не удалось скопировать логи", "logs.copyEmpty": "Логов пока нет",
+    "tun.copy": "Копировать", "set.dlCore": "Скачать",
     "logs.healthIdle": "туннель не активен", "logs.healthTip": "Последний health-срез ядра: задержка, потери, число проверок",
     "diag.title": "Диагностика wisteria", "diag.inactive": "Диагностика работает только для профилей wisteria",
     "diag.inactiveHint": "Подключитесь к профилю wisteria — здесь появится причина сбоя: заблокировали, упал интернет или ключ не принят.",
@@ -271,7 +272,7 @@ const I18N = {
     "set.updCheck": "Check for updates on launch", "set.updNote": "the app and the sing-box / xray cores",
     "set.appVersion": "App version",
     "set.checkUpd": "Check for updates", "set.updAvail": "New version available",
-    "set.updApply": "Download and install", "set.updRestart": "Restart the app",
+    "set.updApply": "Open release page", "set.updRestart": "Restart the app",
     "set.updCore": "Update",
     "toast.coreDl": "Downloading…",
     "toast.updNone": "up to date",
@@ -284,6 +285,7 @@ const I18N = {
     "logs.title": "Logs", "logs.follow": "Auto-scroll", "logs.clear": "Clear",
     "logs.copy": "Copy", "logs.copied": "Logs copied ({n} lines)",
     "logs.copyFail": "Could not copy the logs", "logs.copyEmpty": "No logs yet",
+    "tun.copy": "Copy", "set.dlCore": "Download",
     "logs.healthIdle": "tunnel inactive", "logs.healthTip": "Latest core health slice: latency, loss, probe count",
     "diag.title": "Wisteria diagnostics", "diag.inactive": "Diagnostics only works for wisteria profiles",
     "diag.inactiveHint": "Connect to a wisteria profile — the failure reason will show up here: server blocked, internet down, or the key was rejected.",
@@ -365,7 +367,10 @@ const I18N = {
     "guide.tabFaq": "FAQ",
   },
 };
-let lang = "ru";
+// Before GetSettings answers, follow the phone's language so an English
+// device does not flash Russian for the first frame. The stored setting
+// (which may be either language) wins as soon as it loads.
+let lang = ((navigator.language || "ru").toLowerCase().startsWith("ru")) ? "ru" : "en";
 const t = (k) => (I18N[lang] && I18N[lang][k]) || I18N.ru[k] || k;
 
 // manual-form extra fields per protocol
@@ -499,8 +504,13 @@ function renderContent() {
   else if (S.tab === "profiles") w.innerHTML = renderProfiles();
   else if (S.tab === "logs") w.innerHTML = renderLogs();
   else if (S.tab === "diag") { w.innerHTML = renderDiag(); pullWDiag(); }
-  else if (S.tab === "settings") { w.innerHTML = renderSettings(); fillSettingsForm(); }
+  else if (S.tab === "settings") { w.innerHTML = renderSettings(); fillSettingsForm(S.cfg); }
   wireContent();
+  // The Android shim finishes the settings header (section cards, language
+  // segment) — run it in this same task, before the browser paints, instead
+  // of waiting for its 80 ms MutationObserver debounce. The late injection
+  // was the flash on every settings tab switch.
+  if (window.__wisteriaShimSync) { try { window.__wisteriaShimSync(); } catch (e) { /* shim must never break the SPA */ } }
   renderSidebarFooter();
   if (S.tab === "vpn") ensureExtIP();
 }
@@ -573,7 +583,7 @@ function renderVpn() {
       </div>
       <div class="stats-row">
         <div class="stat-card"><div class="stat-label">${I.clock} ${esc(t("stat.uptime"))}</div><div class="stat-value" id="stat-uptime">${uptimeHTML(st.started_at) || "—"}</div></div>
-        <div class="stat-card ${conn ? "stat-click" : ""}" id="card-ip" ${conn ? `title="${esc(t("vpn.ipHint"))}"` : ""}><div class="stat-label">${I.globe} IP</div><div class="stat-value" style="font-size:13px; line-height:2.4;" id="stat-ip">${esc(S.extIP || (conn && S.extIPErr ? "✕" : "—"))}</div></div>
+        <div class="stat-card ${conn ? "stat-click" : ""}" id="card-ip" ${conn ? `title="${esc(t("vpn.ipHint"))}"` : ""}><div class="stat-label">${I.globe} IP</div><div class="stat-value stat-ip" id="stat-ip">${esc(S.extIP || (conn && S.extIPErr ? "✕" : "—"))}</div></div>
         <div class="stat-card"><div class="stat-label">${I.globe} ${esc(t("stat.proxy"))}</div><div class="stat-value">${st.sys_proxy ? "ON" : "OFF"}</div></div>
       </div>
       ${conn ? `
@@ -599,7 +609,7 @@ function renderVpn() {
           <button class="ghost-btn" id="btn-onboard-add">${I.plus}<span>${esc(t("add.title"))}</span></button>
         </div>
       </div>` : ""}
-      ${st.tun ? `<div class="tun-note">${esc(t("vpn.tunOn"))}</div>` : ""}
+      ${st.tun && !isAndroid ? `<div class="tun-note">${esc(t("vpn.tunOn"))}</div>` : ""}
       ${st.error ? `<div class="error-box actionable"><span>${esc(st.error)}</span>${p ? `<button class="ghost-btn" id="btn-retry">${esc(t("vpn.retry"))}</button>` : ""}</div>` : ""}
     </div>`;
 }
@@ -631,17 +641,17 @@ function profileCard(p) {
       ? `<div class="sli-lat ${p.latency_ms > 0 ? "good" : ""}">${p.latency_ms < 0 ? "ping n/a" : "ping " + p.latency_ms + " ms"}</div>`
       : "";
   return `
-    <div class="server-list-item ${active ? "active-server" : ""}" data-id="${p.id}">
+    <div class="server-list-item ${active ? "active-server" : ""}" data-id="${esc(p.id)}">
       <div class="sli-icon">${typeIcon(p.type)}</div>
       <div class="sli-data">
         <div class="sli-name">${esc(p.name)}${protoBadge(p)}${tlsBadge(p)}</div>
         <div class="sli-addr">${esc(p.host)}:${p.port}${mirrorsLabel(p)}</div>
         ${lat}
       </div>
-      ${p.raw ? `<button class="sli-act shareb" title="${esc(t("profiles.share"))}" data-id="${p.id}">${I.share}</button>` : ""}
-      ${p.type === "wisteria" ? `<button class="sli-act editb" title="${esc(t("profiles.edit"))}" data-id="${p.id}">${I.edit}</button>` : ""}
-      <button class="sli-act pingb" title="ping" data-id="${p.id}" style="${udp ? "display:none" : ""}">${I.ping}</button>
-      <button class="sli-act del" title="delete" data-id="${p.id}">${I.trash}</button>
+      ${p.raw ? `<button class="sli-act shareb" title="${esc(t("profiles.share"))}" data-id="${esc(p.id)}">${I.share}</button>` : ""}
+      ${p.type === "wisteria" ? `<button class="sli-act editb" title="${esc(t("profiles.edit"))}" data-id="${esc(p.id)}">${I.edit}</button>` : ""}
+      <button class="sli-act pingb" title="ping" data-id="${esc(p.id)}" style="${udp ? "display:none" : ""}">${I.ping}</button>
+      <button class="sli-act del" title="delete" data-id="${esc(p.id)}">${I.trash}</button>
       <span class="sli-check" style="${active ? "" : "display:none"}">${I.check}</span>
     </div>`;
 }
@@ -736,8 +746,8 @@ function renderProfilesList() {
       ? `<div class="sub-meta sub-err">${esc(s.error)}</div>`
       : `<div class="sub-meta">${esc(t("subs.updated"))}: ${esc(fmtSubTime(s.updated_at))}</div>` + subUserinfoHTML(s.userinfo);
     const actions = `
-      <button class="sli-act sub-refresh ${S.subBusy[s.id] ? "spin" : ""}" title="${esc(t("subs.refresh"))}" data-id="${s.id}">${I.refresh}</button>
-      <button class="sli-act del" title="delete" data-id="${s.id}">${I.trash}</button>`;
+      <button class="sli-act sub-refresh ${S.subBusy[s.id] ? "spin" : ""}" title="${esc(t("subs.refresh"))}" data-id="${esc(s.id)}">${I.refresh}</button>
+      <button class="sli-act del" title="delete" data-id="${esc(s.id)}">${I.trash}</button>`;
     return renderGroup("sub:" + s.id, s.name, meta,
       visible(S.profiles.filter((p) => p.sub_id === s.id)), "subs.emptyGroup", actions);
   }).join("");
@@ -896,7 +906,11 @@ async function pullWDiag() {
     const w = $("diag-root");
     if (!w || S.tab !== "diag") return;
     const ev = d.events || [];
-    const sig = [d.active, d.status.state, d.last_kind, d.updated, ev.length, ev.length ? ev[ev.length - 1].at : ""].join("|");
+    // NOT d.updated: the bridge stamps it with System.nanoTime(), so it
+    // changed on every 2 s poll and forced a full innerHTML rebuild of the
+    // page (selection/scroll lost, constant repaint). Only real state
+    // transitions belong in the signature.
+    const sig = [d.active, d.status.state, d.status.attempt || 0, d.last_kind, ev.length, ev.length ? ev[ev.length - 1].at : ""].join("|");
     if (w._sig === sig) return;
     w._sig = sig;
     w.innerHTML = diagInner(d);
@@ -1107,7 +1121,17 @@ function renderSettings() {
       </div>
     </div>`;
   }
-  return `<div class="settings-head-row"><div class="settings-title">${esc(t("settings.title"))}</div><button class="ghost-btn" id="btn-open-guide">${I.book}<span>${esc(t("guide.btn"))}</span></button></div>${bar}${body}
+  // Android: title / quick-link cards / tabs are three separate rows. The
+  // desktop one-line header (title + Guide) is what pushed «Диагностика»
+  // off a phone screen, so the guide button stays desktop-only here and the
+  // cards render with the template (the shim's late DOM pass flashed).
+  const secCards = isAndroid ? `
+    <div id="ab-sec-grid">
+      <button class="ab-sec-card" data-abgoto="diag">${I.activity}<span>${esc(t("nav.diag"))}</span><span class="ab-chev">${I.chev}</span></button>
+      <button class="ab-sec-card" data-abgoto="logs">${I.terminal}<span>${esc(t("nav.logs"))}</span><span class="ab-chev">${I.chev}</span></button>
+    </div>` : "";
+  const guideBtn = isAndroid ? "" : `<button class="ghost-btn" id="btn-open-guide">${I.book}<span>${esc(t("guide.btn"))}</span></button>`;
+  return `<div class="settings-head-row"><div class="settings-title">${esc(t("settings.title"))}</div>${guideBtn}</div>${secCards}${bar}${body}
     <div style="margin:6px 0 30px;">
       <button class="submit-btn save-btn" id="btn-save-settings">${esc(t("set.save"))}</button>
     </div>`;
@@ -1643,7 +1667,7 @@ async function loadSettings() {
   S.theme = s.theme || "lilac";
   S.splitMode = s.split_mode || "off";
   S.splitApps = Array.isArray(s.split_apps) ? s.split_apps.slice() : [];
-  lang = s.language || "ru";
+  lang = s.language || lang;
   applyTheme();
   // Values are filled when the settings view renders.
   if (S.tab === "settings") { renderContent(); fillSettingsForm(s); }
@@ -1663,7 +1687,6 @@ async function fillSettingsForm(s) {
   setv("s-wisteria", s.wisteria_core || "");
   setv("s-singbox", s.singbox_core || "");
   setc("s-updcheck", !s.no_update_check);
-  setc("s-autostart", await api().GetAutostart());
   setc("s-startmin", s.start_minimized);
   setc("s-confirmexit", s.confirm_exit);
   setc("s-checkip", s.check_ext_ip);
@@ -1692,7 +1715,7 @@ async function fillSettingsForm(s) {
   if (sel) {
     sel.innerHTML = `<option value="">—</option>` +
       (S.profiles.length ? `<option value="__auto__">${esc(t("auto.name"))} (AUTO)</option>` : "") +
-      S.profiles.map((p) => `<option value="${p.id}">${esc(p.name)} (${esc(p.type)})</option>`).join("");
+      S.profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.type)})</option>`).join("");
     sel.value = s.auto_connect || "";
   }
   if (!S.devInfo && api().GetDeviceInfo) {
@@ -1702,6 +1725,10 @@ async function fillSettingsForm(s) {
       if (el && d && d.id) el.textContent = d.id;
     }).catch(() => {});
   }
+  // Autostart lives in the OS (XDG autostart / registry), not in
+  // settings.json: fill it AFTER the local fields so a slow bridge call
+  // cannot leave the form half-empty (the flash on a settings tab switch).
+  if (api().GetAutostart) api().GetAutostart().then((v) => setc("s-autostart", v)).catch(() => {});
   // The form is filled after the segments were built (async GetSettings):
   // move the highlight to the real values, not the template defaults.
   syncSegments();
@@ -1910,10 +1937,20 @@ setInterval(() => {
 // in 0.4.5). GetState is a cheap read of the engine's shared status;
 // repaint whenever the state differs. Only the state string is compared so
 // a failure's error box is not wiped by a matching state.
+let statePollSeq = 0;
 setInterval(async () => {
-  if (document.hidden || S.busy) return; // paused while backgrounded or connecting
+  // Deliberately NOT paused on S.busy: the Connect call can stay in flight
+  // for tens of seconds while the engine is already connected, and pausing
+  // the reconciler for that window is exactly what let a lost "connected"
+  // push leave the button spinning. The optimistic-connecting grace below
+  // is what protects the tap-time screen, not the busy flag.
+  if (document.hidden) return;
+  const seq = ++statePollSeq;
   try {
     const st = await api().GetState();
+    // A newer poll superseded this reply (CallAsync runs on a worker pool,
+    // so an older snapshot can resolve after a fresher one): drop it.
+    if (seq !== statePollSeq) return;
     // Right after Connect the Android VPN service may not have started the
     // engine yet, so its status is still "disconnected": repainting would
     // drop the optimistic CONNECTING screen within 3 s. Give the service a
@@ -1952,6 +1989,10 @@ async function ensureExtIP() {
 function renderState(st) {
   const prev = S.state;
   S.state = st || S.state;
+  // The Android shim reads this to tell a real "connecting" from the 1.1 s
+  // connected reveal lap (during which the button also carries .connecting
+  // + disabled and must NOT become a clickable «Отмена» → Disconnect).
+  window.__wisteriaState = S.state.state;
   // A real outcome (or a failure) ends the optimistic-connecting grace
   // window used by the 3 s poll.
   if (st && (st.state === "connected" || st.error)) S.connectingAt = 0;
@@ -2019,7 +2060,17 @@ function beginConnectedLap() {
 
 function revealConnected() {
   const btn = $("btn-toggle");
-  if (!btn || S.state.state !== "connected") return;
+  if (!btn) return;
+  if (S.state.state !== "connected") {
+    // The state flapped while the reveal lap was running (the classic
+    // stale "connecting" snapshot). Re-check for a short grace window
+    // instead of bailing forever with the spinner still on screen; a real
+    // connect will also restart the lap through patchVpnState.
+    if (S.state.state === "connecting" && lapStart && (performance.now() - lapStart) < 5000) {
+      connTimer = setTimeout(() => { connTimer = null; revealConnected(); }, 400);
+    }
+    return;
+  }
   if (btn.classList.contains("connected")) return; // already revealed
   const labelEl = document.querySelector(".vpn-status .label");
   if (labelEl) labelEl.textContent = t("vpn.protected");
@@ -2045,6 +2096,11 @@ function patchVpnState() {
   const st = S.state;
   const conn = st.state === "connected";
   const connecting = st.state === "connecting";
+  // A late or out-of-order "connecting" snapshot must not repaint the
+  // button backwards while the 1.1 s connected reveal is still running:
+  // that used to cancel the reveal timer and leave the spinner on screen
+  // even though the engine was connected.
+  if (connTimer && st.state === "connecting") return;
   const labelEl = document.querySelector(".vpn-status .label");
   const attemptSuffix = (connecting && Number(st.attempt) > 1) ? ` (#${Number(st.attempt)})` : "";
   if (labelEl) labelEl.textContent = conn ? t("vpn.protected") : connecting ? (t("vpn.connecting") + attemptSuffix) : t("vpn.unprotected");
@@ -2057,10 +2113,12 @@ function patchVpnState() {
   // innerHTML rebuild (it recreated the button mid-reveal animation). Done
   // before the button block: the connecting → connected branch returns
   // early into beginConnectedLap().
+  // TUN note is a desktop (Linux/Windows) hint: on Android every profile
+  // runs through the VpnService tun anyway, so the line was pure noise.
   const screen = document.querySelector(".vpn-screen");
   if (screen) {
     let tunEl = screen.querySelector(".tun-note");
-    if (st.tun) {
+    if (st.tun && !isAndroid) {
       if (!tunEl) {
         tunEl = document.createElement("div");
         tunEl.className = "tun-note";
@@ -2077,7 +2135,9 @@ function patchVpnState() {
   if (btn) {
     const wasConn = btn.classList.contains("connected");
     if (conn && !wasConn) { beginConnectedLap(); return; }
-    if (!conn && connTimer) { clearTimeout(connTimer); connTimer = null; }
+    // Only a real disconnect cancels a pending reveal. A stale "connecting"
+    // snapshot is handled by the early return at the top of this function.
+    if (!conn && st.state === "disconnected" && connTimer) { clearTimeout(connTimer); connTimer = null; }
     const wasConnecting = btn.classList.contains("connecting");
     if (connecting && !wasConnecting) lapStart = performance.now();
     if (!connecting && !conn) lapStart = 0;

@@ -234,8 +234,13 @@
   // While connecting, the big button becomes an active Cancel (the shared
   // frontend just disables it). The SPA's connecting marker is the button's
   // disabled attribute (renderVpn); "connected" adds the connected class.
+  // The deliberate 1.1 s connected reveal lap also sets disabled+connecting
+  // while the engine is ALREADY connected — tapping that must never
+  // Disconnect, so the SPA state is the final word when it is available.
+  const spaState = () => (typeof window.__wisteriaState === "function" ? window.__wisteriaState() : "");
   const isConnectingBtn = (btn) =>
-    !!btn && btn.disabled && !btn.classList.contains("connected");
+    !!btn && btn.disabled && !btn.classList.contains("connected") &&
+    (spaState() === "" || spaState() === "connecting");
 
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("#btn-toggle");
@@ -269,20 +274,12 @@
   });
 
   // The settings form is re-rendered on every visit; re-apply each time:
-  // - quick links to Логи/Диагностика at the top of the settings view
   // - segmented RU/EN toggle instead of the native <select> dialog
   // (The desktop-only rows — start minimized / confirm exit / autoping — and
   // the Android autostart wording are handled by app.js itself, gated on
   // window.__PLATFORM: mutating rendered DOM from a global observer was both
   // fragile and expensive.)
   let abLangWanted = null; // language picked via the segmented toggle
-  function secCard(tab) {
-    // the boot-time i18n pass has already run by the time these render, so
-    // take the label text from the (hidden, already-translated) sidebar nav
-    const label = document.querySelector(`.sidebar-nav-item[data-tab="${tab}"]`)?.textContent?.trim() || tab;
-    return `<button class="ab-sec-card" data-abgoto="${tab}">${ICONS[tab]}` +
-      `<span data-i18n="nav.${tab}">${label}</span><span class="ab-chev">${ICONS.chev}</span></button>`;
-  }
   // ---------- targeted observers ----------
   // The old code watched EVERY attribute on documentElement (attributes:
   // true on the subtree root): every CSS animation class toggle and every
@@ -314,7 +311,8 @@
   window.__wisteriaSyncBtn = function () {
     const btn = document.getElementById("btn-toggle");
     if (!btn) return;
-    const spaConnecting = btn.disabled && !btn.classList.contains("connected");
+    const spaConnecting = btn.disabled && !btn.classList.contains("connected") &&
+      (spaState() === "" || spaState() === "connecting");
     if (spaConnecting || btn.dataset.abCancel === "1") {
       const txt = btn.querySelector(".connect-text");
       if (btn.dataset.abCancel !== "1") btn.dataset.abCancel = "1";
@@ -363,13 +361,10 @@
     // The SPA re-creates the button on state changes; sync the fresh node.
     window.__wisteriaSyncBtn();
 
-    const title = document.querySelector(".settings-title");
-    if (title && !document.getElementById("ab-sec-grid")) {
-      const grid = document.createElement("div");
-      grid.id = "ab-sec-grid";
-      grid.innerHTML = secCard("logs") + secCard("diag");
-      title.after(grid);
-    }
+    // The settings head cards (#ab-sec-grid) are rendered by renderSettings
+    // itself now. Injected from here, they appeared 80 ms after the first
+    // paint and pushed the header around on every tab switch — the flash
+    // the phone reported. secCard() stays for the «Назад» control below.
 
     // «Назад» on the Логи/Диагностика screens: the phone has no sidebar,
     // and the bottom bar's second tab is not an obvious way back.
@@ -412,6 +407,11 @@
       sync();
     }
   }
+
+  // The SPA calls this synchronously right after it re-renders a view, so
+  // the shim's DOM additions land in the same paint instead of one frame
+  // (and one layout shift) later.
+  window.__wisteriaShimSync = shimSync;
 
   // Coalesce bursts (a tab switch fires several childList records) into one
   // pass, and never run more than a few times a second.

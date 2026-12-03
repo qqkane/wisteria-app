@@ -72,7 +72,10 @@ class WisteriaTileService : TileService() {
     }
 
     private fun engineRunning(): Boolean = try {
-        JSONObject(Mobile.status()).optString("state") in setOf("connecting", "connected", "retrying")
+        // Same predicate as WisteriaBridge.isRunning: a no-network engine is
+        // still a live service (the tile must offer «stop», not a second
+        // connect that the service ignores).
+        JSONObject(Mobile.status()).optString("state") in setOf("connecting", "connected", "retrying", "no_network")
     } catch (_: Throwable) {
         false
     }

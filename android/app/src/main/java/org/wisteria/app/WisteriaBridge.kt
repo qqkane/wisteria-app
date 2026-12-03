@@ -125,7 +125,7 @@ class WisteriaBridge(activity: MainActivity) {
         "GetExternalIP" -> externalIP()
 
         // ---- profiles ----
-        "ListProfiles" -> enrichProfiles(store.listProfiles())
+        "ListProfiles" -> stripPrivateKeys(enrichProfiles(store.listProfiles()))
         "GetActiveID" -> JSONObject.quote(store.activeId())
         "SetActive" -> { store.setActive(args.getString(0)); null }
         "Connect" -> { connect(args.getString(0)); null }
@@ -340,6 +340,17 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
+    // The WebView needs client_pub for display; the private half stays in
+    // the Kotlin store. A page script (or an XSS in profile names/links)
+    // must not be able to read every profile's private key through the
+    // bridge.
+    private fun stripPrivateKeys(arr: JSONArray): JSONArray {
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.remove("client_priv")
+        }
+        return arr
+    }
+
     private fun enrichProfiles(arr: JSONArray): JSONArray {
         for (i in 0 until arr.length()) {
             val p = arr.getJSONObject(i)
@@ -545,7 +556,7 @@ class WisteriaBridge(activity: MainActivity) {
         // Bypass a non-connected/reconnecting TUN interface so subscriptions can
         // refresh and pull fresh mirrors even when the active server is down.
         val bypassTun = EngineHub.engineState != "connected"
-        val res = httpGetWithHeaders(sub.optString("url"), MAX_SUB_BYTES, 15_000, usePhysicalNet = bypassTun)
+        val res = httpGetWithHeaders(sub.optString("url"), MAX_SUB_BYTES, 15_000, usePhysicalNet = bypassTun, deviceHeaders = true)
         val text = decodeSubBody(res.body)
         if (SubscriptionMeta.looksLikeHtml(text)) {
             throw err("сервер вернул HTML-страницу вместо списка ссылок — подписка не изменена")
@@ -1088,6 +1099,11 @@ class WisteriaBridge(activity: MainActivity) {
         if (o.optString("format") != "wisteria-android-backup") {
             throw err("это не файл резервной копии Wisteria")
         }
+        // Ids arrive from a file the user picked: they end up in data-id
+        // attributes and store keys. Generated ids are UUID/hex, so anything
+        // outside [A-Za-z0-9_-] is not ours — skip it instead of importing
+        // an id that could carry markup into the privileged WebView.
+        val safeId = Regex("^[A-Za-z0-9_-]{1,64}$")
         val profiles = o.optJSONArray("profiles") ?: JSONArray()
         val subs = o.optJSONArray("subs") ?: JSONArray()
         var pAdd = 0
@@ -1097,7 +1113,7 @@ class WisteriaBridge(activity: MainActivity) {
             val s = subs.getJSONObject(i)
             val url = s.optString("url")
             if (url.isEmpty()) continue
-            val oldId = s.optString("id")
+            val oldId = s.optString("id").takeIf { it.isNotEmpty() && safeId.matches(it) } ?: ""
             val created = store.addSub(url)
             if (created == null) {
                 val all = store.listSubs()
@@ -1117,8 +1133,9 @@ class WisteriaBridge(activity: MainActivity) {
         }
         for (i in 0 until profiles.length()) {
             val p = profiles.getJSONObject(i)
-            if (p.optString("id").isEmpty()) continue
-            if (store.profile(p.optString("id")) != null) continue
+            val pid = p.optString("id")
+            if (pid.isEmpty() || !safeId.matches(pid)) continue
+            if (store.profile(pid) != null) continue
             subIdMap[p.optString("sub_id")]?.let { p.put("sub_id", it) }
             try {
                 if (store.addProfile(p) != null) pAdd++
@@ -1385,6 +1402,10 @@ class WisteriaBridge(activity: MainActivity) {
         maxBytes: Int,
         timeoutMs: Int,
         usePhysicalNet: Boolean = false,
+        // The HWID triplet is for OUR subscription endpoint (peer device
+        // binding), never for third parties: sending it to ipify/GitHub on
+        // every unrelated GET leaked a stable device identifier.
+        deviceHeaders: Boolean = false,
     ): HttpResponse {
         val targetUrl = URL(url)
         val conn = if (usePhysicalNet) {
@@ -1397,9 +1418,11 @@ class WisteriaBridge(activity: MainActivity) {
         conn.instanceFollowRedirects = true
         conn.setRequestProperty("User-Agent", "WisteriaAndroid/$VERSION")
         conn.setRequestProperty("Accept", "*/*")
-        conn.setRequestProperty("X-Device-ID", store.deviceId())
-        conn.setRequestProperty("X-Device-Name", store.deviceName())
-        conn.setRequestProperty("X-Device-OS", store.deviceOs())
+        if (deviceHeaders) {
+            conn.setRequestProperty("X-Device-ID", store.deviceId())
+            conn.setRequestProperty("X-Device-Name", store.deviceName())
+            conn.setRequestProperty("X-Device-OS", store.deviceOs())
+        }
         try {
             if (conn.responseCode == 403) {
                 throw err("доступ запрещён (403) — возможно, превышен лимит устройств для этой ссылки")
