@@ -48,7 +48,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: qqkane/wisteria
-          ref: v2.1.1
+          ref: v2.1.2
           token: ${{ secrets.WISTERIA_TOKEN }}
           path: wisteria
 
@@ -62,8 +62,8 @@ jobs:
       - name: build wisteria cores
         working-directory: wisteria
         run: |
-          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.1" -o ../desktop/build/bin/wisteria-client.exe ./cmd/wisteria-client
-          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.1" -o ../desktop/build/bin/wisteria-server.exe ./cmd/wisteria-server
+          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.2" -o ../desktop/build/bin/wisteria-client.exe ./cmd/wisteria-client
+          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.2" -o ../desktop/build/bin/wisteria-server.exe ./cmd/wisteria-server
 
       # The GUI shell (nested module; static frontend, no Node needed).
       - name: build desktop shell
@@ -118,7 +118,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: qqkane/wisteria
-          ref: v2.1.1
+          ref: v2.1.2
           token: ${{ secrets.WISTERIA_TOKEN }}
           path: wisteria
 
@@ -135,8 +135,8 @@ jobs:
       - name: build wisteria cores
         working-directory: wisteria
         run: |
-          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.1" -o ../desktop/build/bin/wisteria-client ./cmd/wisteria-client
-          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.1" -o ../desktop/build/bin/wisteria-server ./cmd/wisteria-server
+          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.2" -o ../desktop/build/bin/wisteria-client ./cmd/wisteria-client
+          go build -trimpath -ldflags "-w -s -X github.com/qqkane/wisteria/internal/version.Version=v2.1.2" -o ../desktop/build/bin/wisteria-server ./cmd/wisteria-server
 
       - name: vet and test
         working-directory: desktop
