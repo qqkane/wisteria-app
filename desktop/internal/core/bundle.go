@@ -5,11 +5,11 @@ package core
 //
 //	wisteria://base64url({"v":1,"servers":[{"ep":"host:port","pub":"<b64>",
 //	                   "transport":"tls?","tls_sni":"host?","tls_insecure":true?}],
-//	                   "name":"label","key":"<b64>"})
+//	                   "name":"label","key":"<b64>","lvl":"fast|balance|stealth?"})[#label]
 //
-// The per-server TLS keys (wave 4) are optional and additive to v1: absent
-// or empty means the bare-TCP default, so links minted before the TLS
-// transport existed decode unchanged.
+// The per-server TLS keys (wave 4) and obfuscation preset ("lvl") are
+// optional and additive to v1: absent or empty means the bare-TCP / core
+// default, so links minted before these existed decode unchanged.
 //
 // Two variants:
 //   - invite (no "key"): public material only. The app generates a client
@@ -50,16 +50,31 @@ type bundleServer struct {
 }
 
 type bundlePayload struct {
-	V       int            `json:"v"`
-	Servers []bundleServer `json:"servers"`
-	Name    string         `json:"name"`
-	Key     string         `json:"key"` // link variant only: client private key
+	V         int            `json:"v"`
+	Servers   []bundleServer `json:"servers"`
+	Name      string         `json:"name"`
+	Key       string         `json:"key"`                // link variant only: client private key
+	Level     string         `json:"lvl,omitempty"`      // obfuscation preset label (fast|balance|stealth)
+	LevelLock bool           `json:"lvl_lock,omitempty"` // optional admin lock hint
+}
+
+func normalizeBundlePreset(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fast":
+		return "fast", true
+	case "balance", "balanced":
+		return "balance", true
+	case "stealth", "paranoid":
+		return "stealth", true
+	default:
+		return "", false
+	}
 }
 
 // looksLikeBundle reports whether the line carries a wisteria scheme prefix
-// (current or legacy spelling) with a bare base64 body — the bundle shape.
-// Classic links always contain '@' (pinned pub) or a query/fragment, so they
-// never match.
+// (current or legacy spelling) with a bare base64 body — the bundle shape
+// (an optional #fragment label is allowed). Classic URI links always contain
+// '@' or ':' or '?' before '#'.
 func looksLikeBundle(raw string) bool {
 	s := strings.TrimSpace(raw)
 	i := strings.Index(s, "://")
@@ -71,7 +86,11 @@ func looksLikeBundle(raw string) bool {
 		return false
 	}
 	body := s[i+3:]
-	return body != "" && !strings.ContainsAny(body, "@?#")
+	if hash := strings.IndexByte(body, '#'); hash >= 0 {
+		body = body[:hash]
+	}
+	body = strings.TrimSpace(body)
+	return body != "" && !strings.ContainsAny(body, "@:?")
 }
 
 // ParseWisteriaBundle decodes a bundle link into one profile per server.
@@ -87,6 +106,11 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 	scheme, body := s[:i], strings.TrimSpace(s[i+3:])
 	if !strings.EqualFold(scheme, string(TWisteria)) && !strings.EqualFold(scheme, "wysteria") {
 		return nil, errors.New("не wisteria-ссылка")
+	}
+	fragName := ""
+	if hash := strings.IndexByte(body, '#'); hash >= 0 {
+		fragName = unescape(body[hash+1:])
+		body = strings.TrimSpace(body[:hash])
 	}
 	payload := b64Flexible(body)
 	if payload == "" {
@@ -110,17 +134,32 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 	if len(b.Servers) == 0 {
 		return nil, errors.New("в наборе нет ни одного сервера")
 	}
-	name := b.Name
+	preset := ""
+	if lvlRaw := strings.TrimSpace(b.Level); lvlRaw != "" {
+		norm, ok := normalizeBundlePreset(lvlRaw)
+		if !ok {
+			return nil, fmt.Errorf("неизвестный уровень обфускации %q (ожидался fast, balance или stealth)", lvlRaw)
+		}
+		preset = norm
+	}
+	name := strings.TrimSpace(fragName)
+	if name == "" {
+		name = strings.TrimSpace(b.Name)
+	}
 	if r := []rune(name); len(r) > bundleMaxNameLen {
 		name = string(r[:bundleMaxNameLen])
 	}
 	clientPriv := ""
+	clientPub := ""
 	if k := strings.TrimSpace(b.Key); k != "" {
 		raw32, err := decodeKey32(k)
 		if err != nil {
 			return nil, fmt.Errorf("клиентский ключ: %v", err)
 		}
 		clientPriv = base64.StdEncoding.EncodeToString(raw32)
+		if pub, perr := PublicKeyFromPrivate(clientPriv); perr == nil {
+			clientPub = pub
+		}
 	}
 	out := make([]Profile, 0, len(b.Servers))
 	for i, srv := range b.Servers {
@@ -165,7 +204,11 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 			Type:   TWisteria,
 			Host:   host,
 			Port:   port,
+			Invite: clientPriv == "",
 			Fields: map[string]string{},
+		}
+		if preset != "" {
+			p.Fields["preset"] = preset
 		}
 		if tr == "tls" {
 			p.Transport = "tls"
@@ -177,6 +220,7 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 		}
 		if clientPriv != "" {
 			p.ClientPriv = clientPriv
+			p.ClientPub = clientPub
 		}
 		// A one-server bundle keeps the raw link so store dedupe works;
 		// a multi expansion drops Raw — store.Add dedupes by Raw and would

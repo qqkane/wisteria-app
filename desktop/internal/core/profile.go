@@ -61,6 +61,8 @@ type Profile struct {
 	Raw        string            `json:"raw,omitempty"`
 	Fields     map[string]string `json:"fields,omitempty"`
 	ClientPriv string            `json:"client_priv,omitempty"` // wisteria X25519 private key (base64)
+	ClientPub  string            `json:"client_pub,omitempty"`  // wisteria X25519 public key (base64, derived for UI/invite sharing)
+	Invite     bool              `json:"invite,omitempty"`      // true when imported from an invite/manual profile without pre-authorized server key
 	CreatedAt  time.Time         `json:"created_at"`
 	LatencyMs  int64             `json:"latency_ms,omitempty"` // last TCP ping; -1 = failed
 	SourceID   string            `json:"sub_id,omitempty"`     // subscription that imported this profile
@@ -76,6 +78,17 @@ type Profile struct {
 
 // Endpoint returns host:port.
 func (p Profile) Endpoint() string { return joinHostPort(p.Host, p.Port) }
+
+// populatePublicKey derives ClientPub from ClientPriv for wisteria profiles
+// when ClientPub is not already populated.
+func (p *Profile) populatePublicKey() {
+	if p.Type != TWisteria || p.ClientPriv == "" {
+		return
+	}
+	if pub, err := PublicKeyFromPrivate(p.ClientPriv); err == nil && pub != "" {
+		p.ClientPub = pub
+	}
+}
 
 // ValidateTransport reports whether s is a transport value this build
 // speaks: "" (the bare-TCP default), "tcp" or "tls" (wave 4). Mirrors the

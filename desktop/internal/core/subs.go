@@ -186,7 +186,7 @@ func ParseSubscriptionBody(body string) (SubFetch, error) {
 			continue
 		}
 		low := strings.ToLower(line)
-		if strings.HasPrefix(low, "<!doctype") || strings.HasPrefix(low, "<html") {
+		if strings.HasPrefix(low, "<!doctype") || strings.HasPrefix(low, "<html") || strings.HasPrefix(low, "<head") || strings.HasPrefix(low, "<body") {
 			sawHTML = true
 			continue
 		}

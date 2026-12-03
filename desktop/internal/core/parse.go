@@ -388,13 +388,35 @@ func parseWisteria(p Profile, userinfo string, q map[string]string) (Profile, er
 			p.Fields[k] = v
 		}
 	}
+	// Optional client private key in URI dialect (?key=... or ?client_priv=...).
+	// When absent, the link is treated as an invite and store.Add generates a local keypair.
+	clientKey := strings.TrimSpace(q["key"])
+	if clientKey == "" {
+		clientKey = strings.TrimSpace(q["client_priv"])
+	}
+	if clientKey != "" {
+		raw32, err := decodeKey32(clientKey)
+		if err != nil {
+			return Profile{}, fmt.Errorf("wisteria: клиентский ключ: %v", err)
+		}
+		p.ClientPriv = base64.StdEncoding.EncodeToString(raw32)
+		p.populatePublicKey()
+		p.Invite = false
+	} else {
+		p.Invite = true
+	}
 	// Obfuscation preset label (core internal/presets). Per-profile default;
 	// the UI can override it later. Unknown labels are import errors.
-	if v := strings.TrimSpace(q["lvl"]); v != "" {
-		if !validPreset(v) {
-			return Profile{}, fmt.Errorf("wisteria: lvl = %q — нужен fast|balance|stealth", v)
+	lvlRaw := strings.TrimSpace(q["lvl"])
+	if lvlRaw == "" {
+		lvlRaw = strings.TrimSpace(q["level"])
+	}
+	if lvlRaw != "" {
+		norm, ok := normalizeBundlePreset(lvlRaw)
+		if !ok {
+			return Profile{}, fmt.Errorf("wisteria: lvl = %q — нужен fast|balance|stealth", lvlRaw)
 		}
-		p.Fields["preset"] = v
+		p.Fields["preset"] = norm
 	}
 	// TLS transport (wave 4): optional query params riding the same link
 	// format. Absent = bare TCP, so pre-TLS links parse unchanged. Strict
@@ -409,13 +431,21 @@ func parseWisteria(p Profile, userinfo string, q map[string]string) (Profile, er
 	default:
 		return Profile{}, fmt.Errorf("wisteria: transport = %q — нужен «tcp» или «tls»", tr)
 	}
-	if sni := strings.TrimSpace(q["tls_sni"]); sni != "" {
+	sni := strings.TrimSpace(q["tls_sni"])
+	if sni == "" {
+		sni = strings.TrimSpace(q["sni"])
+	}
+	if sni != "" {
 		if err := ValidSNI(sni); err != nil {
 			return Profile{}, fmt.Errorf("wisteria: %v", err)
 		}
 		p.TLSSNI = sni
 	}
-	switch v := strings.ToLower(strings.TrimSpace(q["tls_insecure"])); v {
+	insecRaw := q["tls_insecure"]
+	if insecRaw == "" {
+		insecRaw = q["insecure"]
+	}
+	switch v := strings.ToLower(strings.TrimSpace(insecRaw)); v {
 	case "":
 	case "1", "true", "yes":
 		p.TLSInsecure = true

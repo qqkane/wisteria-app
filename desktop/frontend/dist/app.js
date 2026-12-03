@@ -170,6 +170,10 @@ const I18N = {
     "profiles.fastestNone": "Нет профилей с известным пингом — сначала пропингуйте",
     "profiles.fastestDone": "Выбран «{name}» · {ms} ms",
     "edit.title": "Изменить профиль", "edit.save": "Сохранить",
+    "edit.clientPub": "Ваш публичный ключ (добавьте на сервер для инвайта)",
+    "edit.copyCmd": "Скопировать команду wisteria-peer add",
+    "diag.pubHint": "Ваш публичный ключ для добавления на сервер:",
+    "diag.copyPub": "Копировать ключ",
     "qr.title": "Поделиться профилем", "qr.hint": "Отсканируйте камерой телефона", "qr.copy": "Копировать ссылку",
     "toast.copied": "Скопировано",
     "auto.name": "Автопрофиль",
@@ -307,6 +311,10 @@ const I18N = {
     "profiles.fastestNone": "No profile has a known ping — ping them first",
     "profiles.fastestDone": "Selected «{name}» · {ms} ms",
     "edit.title": "Edit profile", "edit.save": "Save",
+    "edit.clientPub": "Your public key (add to server for invite links)",
+    "edit.copyCmd": "Copy wisteria-peer add command",
+    "diag.pubHint": "Your public key to authorize on the server:",
+    "diag.copyPub": "Copy key",
     "qr.title": "Share profile", "qr.hint": "Scan with your phone camera", "qr.copy": "Copy link",
     "toast.copied": "Copied",
     "auto.name": "Auto-Profile",
@@ -820,9 +828,18 @@ function diagInner(d) {
         <div class="diag-ev"><span class="diag-ev-time">${esc(new Date(e.at).toLocaleTimeString())}</span><span class="dg-k dg-k-${esc(e.kind)}">${esc(e.kind)}</span><span class="diag-ev-text">${esc(diagEvText(e))}</span></div>`).join("")}</div>`
       : `<p class="diag-empty">${esc(t("diag.noEvents"))}</p>`}
     </div>`;
+  const activeProf = S.profiles.find((x) => x.id === (d.status.profile_id || S.selected));
+  const pubBanner = (key === "diag.bBlocked" && activeProf && activeProf.client_pub) ? `
+    <div class="diag-card" style="margin-bottom:12px;">
+      <div style="font-size:12.5px; color:var(--muted); margin-bottom:6px;">${esc(t("diag.pubHint"))}</div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <code class="mono" style="flex:1; overflow:hidden; text-overflow:ellipsis; font-size:12px;">${esc(activeProf.client_pub)}</code>
+        <button type="button" class="ghost-btn" id="btn-diag-copy-pub" data-pub="${esc(activeProf.client_pub)}">${esc(t("diag.copyPub"))}</button>
+      </div>
+    </div>` : "";
   return `
     <div class="diag-banner ${cls}"><div class="diag-banner-ic">${cls === "ok" ? I.check : cls === "bad" ? I.xmark : I.clock}</div><div><b>${esc(t(key))}</b></div></div>
-    ${chips}${table}${feed}
+    ${pubBanner}${chips}${table}${feed}
     <button class="ghost-btn" id="btn-diag-logs">${esc(t("diag.openLogs"))}</button>`;
 }
 
@@ -1228,6 +1245,17 @@ function openEditModal(id) {
   $("e-transport").value = p.transport === "tls" ? "tls" : "tcp";
   $("e-sni").value = p.tls_sni || "";
   $("e-insecure").checked = !!p.tls_insecure;
+  const pubGrp = $("e-pub-group");
+  const pubInp = $("e-client-pub");
+  if (pubGrp && pubInp) {
+    if (p.type === "wisteria" && p.client_pub) {
+      pubInp.value = p.client_pub;
+      pubGrp.classList.remove("hidden");
+    } else {
+      pubInp.value = "";
+      pubGrp.classList.add("hidden");
+    }
+  }
   syncEditTlsRows();
   $("modal-edit").classList.add("show");
 }
@@ -2163,7 +2191,12 @@ $("btn-import").addEventListener("click", async () => {
   $("import-area").value = "";
   const box = $("import-errors");
   box.innerHTML = "";
-  if (res.added.length) {
+  if (res.subscriptions) {
+    box.insertAdjacentHTML("beforeend", `<div class="ok">✓ ${t("toast.clipSubs").replace("{n}", String(res.subscriptions))}</div>`);
+    showToast(t("toast.clipSubs").replace("{n}", String(res.subscriptions)));
+    await loadSubs();
+  }
+  if (res.added && res.added.length) {
     box.insertAdjacentHTML("beforeend", `<div class="ok">✓ ${t("toast.added")}: ${res.added.length}</div>`);
     showToast(`✓ ${t("toast.added")}: ${res.added.length}`);
   }
@@ -2244,8 +2277,33 @@ whenReady(async () => {
   // #diag-root (and this button) whenever the feed changes, which strips
   // any listener bound in wireContent — delegate at the document level
   // instead, so the binding survives re-renders.
-  document.addEventListener("click", (ev) => {
-    if (ev.target && ev.target.closest && ev.target.closest("#btn-diag-logs")) switchTab("logs");
+  document.addEventListener("click", async (ev) => {
+    const tEl = ev.target && ev.target.closest ? ev.target : null;
+    if (!tEl) return;
+    if (tEl.closest("#btn-diag-logs")) { switchTab("logs"); return; }
+    const diagCopy = tEl.closest("#btn-diag-copy-pub");
+    if (diagCopy && diagCopy.dataset.pub) {
+      const pub = diagCopy.dataset.pub;
+      try { await api().CopyToClipboard(pub); showToast(t("toast.copied")); }
+      catch (_) { try { await navigator.clipboard.writeText(pub); showToast(t("toast.copied")); } catch (__) {} }
+      return;
+    }
+    if (tEl.closest("#btn-copy-client-pub")) {
+      const pub = ($("e-client-pub") && $("e-client-pub").value) || "";
+      if (!pub) return;
+      try { await api().CopyToClipboard(pub); showToast(t("toast.copied")); }
+      catch (_) { try { await navigator.clipboard.writeText(pub); showToast(t("toast.copied")); } catch (__) {} }
+      return;
+    }
+    if (tEl.closest("#btn-copy-peer-cmd")) {
+      const pub = ($("e-client-pub") && $("e-client-pub").value) || "";
+      if (!pub) return;
+      const rawName = (($("e-name") && $("e-name").value) || "peer").trim().replace(/[^a-zA-Z0-9._-]+/g, "-") || "peer";
+      const cmd = `wisteria-peer add ${rawName} ${pub}`;
+      try { await api().CopyToClipboard(cmd); showToast(t("toast.copied")); }
+      catch (_) { try { await navigator.clipboard.writeText(cmd); showToast(t("toast.copied")); } catch (__) {} }
+      return;
+    }
   });
   // TUN preflight actions are delegated: the card is patched in place and
   // rebuilt on every state event, which would strip per-node listeners.

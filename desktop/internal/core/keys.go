@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"strings"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -28,4 +29,18 @@ func GenerateX25519() (privB64, pubB64 string, err error) {
 		return "", "", fmt.Errorf("x25519: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(priv), base64.StdEncoding.EncodeToString(pub), nil
+}
+
+// PublicKeyFromPrivate derives the base64-encoded X25519 public key from a
+// base64-encoded 32-byte private scalar.
+func PublicKeyFromPrivate(privB64 string) (string, error) {
+	raw, err := decodeKey32(strings.TrimSpace(privB64))
+	if err != nil {
+		return "", err
+	}
+	pub, err := curve25519.X25519(raw, curve25519.Basepoint)
+	if err != nil {
+		return "", fmt.Errorf("x25519: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(pub), nil
 }

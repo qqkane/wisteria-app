@@ -53,6 +53,9 @@ func OpenStore(appDataDir string) (*Store, error) {
 			s.Subs = disk.Subs // without this subscriptions vanish on every restart
 			s.ActiveID = disk.ActiveID
 			normalizeLegacyTypes(s.Profiles)
+			for i := range s.Profiles {
+				s.Profiles[i].populatePublicKey()
+			}
 		} else {
 			// An unparseable store must survive the next save: saveLocked
 			// renames over profiles.json, which would replace the corrupt
@@ -159,12 +162,15 @@ func (s *Store) Add(p Profile) (Profile, error) {
 		p.ID = newID()
 	}
 	if p.Type == TWisteria && p.ClientPriv == "" {
-		priv, _, err := GenerateX25519()
+		priv, pub, err := GenerateX25519()
 		if err != nil {
 			return Profile{}, err
 		}
 		p.ClientPriv = priv
+		p.ClientPub = pub
+		p.Invite = true
 	}
+	p.populatePublicKey()
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = time.Now()
 	}
@@ -455,14 +461,20 @@ func (s *Store) ReplaceSubscriptionProfiles(subID string, fresh []Profile) (int,
 			delete(reusable, subKey(&np))
 			np.ID, np.CreatedAt, np.LatencyMs = ex.ID, ex.CreatedAt, ex.LatencyMs
 			if np.Type == TWisteria {
-				np.ClientPriv = ex.ClientPriv
 				if np.ClientPriv == "" {
-					priv, _, err := GenerateX25519()
+					np.ClientPriv = ex.ClientPriv
+					np.Invite = ex.Invite || np.ClientPriv == ""
+				}
+				if np.ClientPriv == "" {
+					priv, pub, err := GenerateX25519()
 					if err != nil {
 						return 0, err
 					}
 					np.ClientPriv = priv
+					np.ClientPub = pub
+					np.Invite = true
 				}
+				np.populatePublicKey()
 			}
 			out = append(out, np)
 			continue
@@ -471,12 +483,15 @@ func (s *Store) ReplaceSubscriptionProfiles(subID string, fresh []Profile) (int,
 			np.ID = newID()
 		}
 		if np.Type == TWisteria && np.ClientPriv == "" {
-			priv, _, err := GenerateX25519()
+			priv, pub, err := GenerateX25519()
 			if err != nil {
 				return 0, err
 			}
 			np.ClientPriv = priv
+			np.ClientPub = pub
+			np.Invite = true
 		}
+		np.populatePublicKey()
 		if np.CreatedAt.IsZero() {
 			np.CreatedAt = now
 		}

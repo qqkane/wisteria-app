@@ -105,11 +105,10 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	if !o.ModernDNS {
 		in["sniff"] = true
 	}
-	if o.ModernDNS && len(serverCIDRs) > 0 {
+	if len(serverCIDRs) > 0 {
 		// Kernel-level exclusion: packets to the VPN server never enter
-		// wintun at all, which removes the direct-connection loop the
-		// route rule alone could not break (the helper's own sockets are
-		// not covered by a process_path rule on every platform).
+		// the TUN device at all, preventing routing loops on both modern
+		// and legacy sing-box versions.
 		in["route_exclude_address"] = serverCIDRs
 	}
 
@@ -186,6 +185,12 @@ func TunConfig(o TunOptions) ([]byte, error) {
 
 	dns := map[string]any{}
 	if newDNS {
+		if !o.ModernDNS {
+			rules = append([]any{
+				map[string]any{"action": "sniff"},
+				map[string]any{"inbound": []string{"tun-in"}, "protocol": "dns", "action": "hijack-dns"},
+			}, rules...)
+		}
 		remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
 		dns["servers"] = []any{
 			remote,

@@ -488,15 +488,35 @@ type LinkError struct {
 }
 
 type AddResult struct {
-	Added  []core.Profile `json:"added"`
-	Errors []LinkError    `json:"errors"`
+	Subscriptions int            `json:"subscriptions"`
+	Added         []core.Profile `json:"added"`
+	Errors        []LinkError    `json:"errors"`
 }
 
-// AddLinks imports one or more share links (newline separated). A wisteria
-// bundle link expands to one profile per server.
+// AddLinks imports one or more share links or subscription URLs (newline
+// separated). A wisteria bundle link expands to one profile per server.
 func (a *App) AddLinks(text string) AddResult {
 	res := AddResult{Added: []core.Profile{}, Errors: []LinkError{}}
 	for _, line := range splitLines(text) {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+			sub, err := a.store.AddSubscription("", line)
+			if err != nil {
+				res.Errors = append(res.Errors, LinkError{Line: shorten(line), Error: err.Error()})
+				continue
+			}
+			if sub.UpdatedAt.IsZero() && sub.Count == 0 {
+				if _, ferr := a.RefreshSubscription(sub.ID); ferr != nil {
+					res.Errors = append(res.Errors, LinkError{Line: sub.Name, Error: ferr.Error()})
+					continue
+				}
+			}
+			res.Subscriptions++
+			continue
+		}
 		profs, err := core.ParseLinkAll(line)
 		if err != nil {
 			res.Errors = append(res.Errors, LinkError{Line: shorten(line), Error: err.Error()})

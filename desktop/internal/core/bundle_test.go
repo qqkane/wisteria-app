@@ -216,3 +216,47 @@ func TestSubscriptionWithBundleLine(t *testing.T) {
 		t.Fatalf("bundle expansion wrong: %+v", res.Profiles[:2])
 	}
 }
+
+func TestParseLinkBundleLevelAndFragment(t *testing.T) {
+	link := mintBundle(t, bundlePayload{
+		V: 1,
+		Servers: []bundleServer{
+			{EP: "203.0.113.10:443", Pub: pub32},
+		},
+		Name:  "OldName",
+		Level: "stealth",
+	}) + "#Custom%20Label"
+	profs, err := ParseLinkAll(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profs) != 1 {
+		t.Fatalf("got %d profiles, want 1", len(profs))
+	}
+	if profs[0].Name != "Custom Label" {
+		t.Fatalf("name = %q, want Custom Label", profs[0].Name)
+	}
+	if profs[0].Fields["preset"] != "stealth" {
+		t.Fatalf("preset = %q, want stealth", profs[0].Fields["preset"])
+	}
+	if !profs[0].Invite {
+		t.Fatal("invite variant must set Invite = true")
+	}
+
+	// Store generates keypair and derives ClientPub for invites.
+	st, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.Add(profs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ClientPriv == "" || saved.ClientPub == "" {
+		t.Fatalf("expected generated keypair on invite profile: priv=%q pub=%q", saved.ClientPriv, saved.ClientPub)
+	}
+	derived, err := PublicKeyFromPrivate(saved.ClientPriv)
+	if err != nil || derived != saved.ClientPub {
+		t.Fatalf("ClientPub mismatch: got %q, want %q (err=%v)", saved.ClientPub, derived, err)
+	}
+}

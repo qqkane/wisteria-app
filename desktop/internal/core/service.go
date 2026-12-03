@@ -351,7 +351,8 @@ type session struct {
 	httpAddr  string
 	bridge    *HTTPBridge
 	proxySet  bool
-	tunConf   string // TUN helper config file, removed on teardown
+	tunConf   string        // TUN helper config file, removed on teardown
+	tunExited chan struct{} // closed when TUN helper exits after startup
 }
 
 type Service struct {
@@ -819,10 +820,12 @@ func (s *Service) supervise(sess *session, ctx context.Context, cancel context.C
 			return
 		}
 		tunActive = true
+		sess.tunExited = make(chan struct{})
 		go func() {
-			<-tunWait
+			terr := <-tunWait
+			close(sess.tunExited)
 			if ctx.Err() == nil {
-				s.logf("TUN-процесс завершился — остановка сессии")
+				s.logf("TUN-процесс завершился (%v) — остановка сессии", terr)
 				cancel()
 			}
 		}()
@@ -885,8 +888,16 @@ func (s *Service) supervise(sess *session, ctx context.Context, cancel context.C
 	// Wait for the core to exit (user stop, watchdog kill, crash) and tear
 	// everything down.
 	var waitErr error
+	var tunDoneCh <-chan struct{}
+	if sess.tunExited != nil {
+		tunDoneCh = sess.tunExited
+	}
 	select {
 	case waitErr = <-waitCh:
+	case <-tunDoneCh:
+		cancel()
+		_ = <-waitCh
+		waitErr = errors.New("TUN-помощник завершился во время работы сессии")
 	case <-ctx.Done():
 		// Stop() cancelled: the process is being killed; reap it.
 		_ = <-waitCh
@@ -1166,9 +1177,37 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 	}
 	// The main core's own upstream connection must bypass the tunnel,
 	// otherwise it loops back into the TUN.
-	ips, err := resolveServerAddrs(sess.profile.Host)
-	if err != nil {
-		return nil, fmt.Errorf("TUN: не удалось определить адрес сервера %s: %v", sess.profile.Host, err)
+	var ips []string
+	var lastResolveErr error
+	if h := strings.TrimSpace(sess.profile.Host); h != "" {
+		if resolved, rerr := resolveServerAddrs(h); rerr == nil {
+			ips = append(ips, resolved...)
+		} else {
+			lastResolveErr = rerr
+		}
+	}
+	if extraHosts, ok := sess.profile.Fields["servers"]; ok && extraHosts != "" {
+		for _, rawEp := range strings.Split(extraHosts, ",") {
+			rawEp = strings.TrimSpace(rawEp)
+			if rawEp == "" {
+				continue
+			}
+			h, _, serr := net.SplitHostPort(rawEp)
+			if serr != nil {
+				h = rawEp
+			}
+			if h == "" {
+				continue
+			}
+			if resolved, rerr := resolveServerAddrs(h); rerr == nil {
+				ips = append(ips, resolved...)
+			} else if lastResolveErr == nil {
+				lastResolveErr = rerr
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("TUN: не удалось определить адрес сервера %s: %v", sess.profile.Host, lastResolveErr)
 	}
 	// Capability flags of THIS binary (cached by path+size+mtime): after a
 	// core download or a path change the freshly installed engine gets a
@@ -1248,7 +1287,7 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 			return nil, fmt.Errorf("TUN (sing-box) завершился до готовности: %v", err)
 		default:
 		}
-		if _, err := net.InterfaceByName(tunInterfaceName); err == nil {
+		if iface, err := net.InterfaceByName(tunInterfaceName); err == nil && iface.Index > 0 && (iface.Flags&net.FlagUp) != 0 {
 			return waitCh, nil
 		}
 		time.Sleep(300 * time.Millisecond)
