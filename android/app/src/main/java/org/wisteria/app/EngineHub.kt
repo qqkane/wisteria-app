@@ -272,6 +272,25 @@ object EngineHub {
         return out
     }
 
+    fun logsSince(since: Long): JSONArray {
+        val out = JSONArray()
+        synchronized(lock) {
+            pruneLocked()
+            for (l in logs) {
+                if (l.seq > since) {
+                    out.put(
+                        JSONObject()
+                            .put("seq", l.seq)
+                            .put("tag", l.tag)
+                            .put("text", l.text)
+                            .put("at", l.at)
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     fun clearLogs() {
         synchronized(lock) {
             logs.clear()
