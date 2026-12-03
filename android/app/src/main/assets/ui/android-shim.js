@@ -128,10 +128,18 @@
     EventsEmit() {}, // the frontend never emits; keep the shape complete
   };
 
+  let userCanceledAt = 0;
+
   // The Kotlin side evaluates this for every pushed event.
   window.__wisteriaEmit = function (event, payloadJson) {
     let data = null;
     try { data = payloadJson == null ? null : JSON.parse(payloadJson); } catch (e) { /* null */ }
+    if (event === "state" && data && data.state === "connecting" && userCanceledAt && (Date.now() - userCanceledAt) < 2500) {
+      return;
+    }
+    if (event === "state" && data && data.state !== "connecting") {
+      userCanceledAt = 0;
+    }
     (handlers[event] || []).forEach((cb) => {
       try { cb(data); } catch (e) { console.error(e); }
     });
@@ -235,6 +243,7 @@
     if (btn.dataset.abCancel === "1" || isConnectingBtn(btn)) {
       ev.preventDefault();
       ev.stopImmediatePropagation();
+      userCanceledAt = Date.now();
       call("Disconnect").catch(() => {});
       // Instant feedback: do not wait for the service's state event (the
       // user saw a dead button when that round-trip stalled). The next

@@ -49,28 +49,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var web: WebView
     private lateinit var bridge: WisteriaBridge
 
-    /** The FrameLayout that pads the system bars. Kept so a theme change can
-     *  repaint the strips behind them (API 35 ignores window.statusBarColor
-     *  under enforced edge-to-edge, so the view background IS the chrome). */
     private var rootView: android.widget.FrameLayout? = null
-
-    /** This activity's own event emitter — onDestroy removes exactly it,
-     *  never the whole registry: restartApp() creates the new activity
-     *  BEFORE the old one is destroyed, and a blanket clear() wiped the
-     *  fresh emitter (push events died until the next recreation). */
     private var emitter: ((String, String) -> Unit)? = null
 
-    /** Latest bottom system inset in CSS px, mirrored to the page as
-     *  --sat-bottom (see onCreate). -1 until the first insets dispatch. */
     @Volatile
     private var navInsetPx: Int = -1
 
     @Volatile
     private var pageReady = false
 
-    /** (Re)injects the inset variable: the first insets dispatch usually
-     *  lands before the page exists, and every page load wipes inline
-     *  styles, so the value is pushed on insets change AND on load finish. */
     private fun pushSafeInsetJs() {
         val px = navInsetPx
         if (px < 0 || !pageReady || isFinishing || isDestroyed) return
@@ -83,12 +70,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** The strips left visible by the inset padding (status bar above the
-     *  glass header, nav bar below it) must blend with them, not fight them.
-     *  A light theme (arctic) needs light strips with DARK system icons —
-     *  the old hardcoded near-black bars with light icons put white status
-     *  icons on a white page. Called on theme changes too, since the web
-     *  chrome re-themes via CSS. */
     fun applyThemeFromSettings() {
         val themeId = try {
             AndroidStore(this).settings().optString("theme", "lilac")
@@ -125,17 +106,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         EngineHub.init(applicationContext)
+        RuRoutes.warmUp(applicationContext)
         web = WebView(this)
         web.setBackgroundColor(Color.parseColor("#14101f"))
-        // No blue glow/edge shimmer on scroll: the SPA scrolls its own
-        // container, so the overscroll effect only ever appeared as an
-        // artifact over the glass panels.
         web.overScrollMode = android.view.View.OVER_SCROLL_NEVER
         web.settings.apply {
             javaScriptEnabled = true
-            domStorageEnabled = true // the frontend keeps group-collapse state in localStorage
-            // file:///android_asset loads regardless of this flag; leaving
-            // file access on only widened what a script-injection could read.
+            domStorageEnabled = true
             allowFileAccess = false
         }
         web.webViewClient = object : WebViewClient() {
@@ -144,10 +121,6 @@ class MainActivity : AppCompatActivity() {
                 pushSafeInsetJs()
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // Only the bundled asset page may render here: the JS bridge
-                // is bound for it and must never be exposed to a remote
-                // origin. Everything else (a future «скачать релиз» link,
-                // help pages) leaves for the system browser.
                 if (request.url.scheme == "file") return false
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, request.url))
@@ -166,23 +139,9 @@ class MainActivity : AppCompatActivity() {
         WisteriaBridgeHolder.instance = bridge
         web.addJavascriptInterface(bridge, "WisteriaAndroid")
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
-        // Edge-to-edge: with targetSdk 35 the window spans the whole screen
-        // anyway, so the app goes under the system bars on purpose. The
-        // frame is padded on the top/sides (status bar, cutout, navigation
-        // side strips) so the header and content never hide under them,
-        // while the bottom is left open: the webview reaches the physical
-        // bottom edge, its viewport carries viewport-fit=cover, and the CSS
-        // pads the bottom navigation with env(safe-area-inset-bottom). That
-        // makes the nav bar's glass blend behind the gesture pill / nav
-        // buttons instead of leaving a black strip under the app.
-        // The IME inset lifts the content above the keyboard on API 30+,
-        // where adjustResize no longer resizes the window.
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = android.widget.FrameLayout(this)
         rootView = root
-        // API 35 ignores window.statusBarColor under enforced edge-to-edge,
-        // so the padded strips show the view background of the frame — keep
-        // it the app near-black, and the system icons light on top of it.
         root.setBackgroundColor(Color.parseColor("#14101f"))
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
@@ -195,17 +154,6 @@ class MainActivity : AppCompatActivity() {
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        // The listener stays on the DECOR view — the dispatch origin —
-        // because with targetSdk 35 insets that a plain content-view
-        // listener expects may never arrive; the padding goes to the frame.
-        // Insets are NOT consumed: Chromium's safe-area (env(safe-area-inset-*)
-        // with viewport-fit=cover) is computed from the insets the WebView
-        // itself receives, and a CONSUMED dispatch left env() at 0 — the nav
-        // bar sat under the system buttons again. IME insets are zeroed in
-        // the forwarded copy (the frame padding already lifts the content
-        // above the keyboard; letting Chromium shrink the visual viewport
-        // too would move the page up twice). The nav-bar inset is mirrored
-        // into a CSS variable as a second belt: --sat-bottom, in CSS px.
         val density = resources.displayMetrics.density
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
             val bars = insets.getInsets(
@@ -222,18 +170,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         emitter = { event, payload ->
-            // evaluateJavascript must run on the UI thread; skip silently
-            // when the webview is gone (activity finishing).
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    // quote() the event name: a JSON string literal is a
-                    // valid JS expression even if a future pushEvent uses a
-                    // name with quotes; payload is already JSON or null.
-                    // The guard: engine state events can fire while the
-                    // page is still loading — before android-shim.js has
-                    // defined __wisteriaEmit — and an uncaught TypeError
-                    // just spams the console (the frontend re-pulls state
-                    // on its 3s poll, so dropping an early event is safe).
                     web.evaluateJavascript(
                         "window.__wisteriaEmit && window.__wisteriaEmit(${JSONObject.quote(event)}, $payload)", null
                     )
@@ -248,8 +186,6 @@ class MainActivity : AppCompatActivity() {
         handleIntentExtras(intent)
         refreshShortcuts()
 
-        // Android 13+ hides the VPN notification without the runtime grant;
-        // denial is harmless (the foreground service still runs).
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -257,10 +193,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** The bridge asks for VPN consent mid-Connect; the retry follows here.
-     *  Called from the WebView bridge thread — the dialog must be launched
-     *  on the UI thread. The pending id lives in VpnConsentHolder so a
-     *  recreation while the dialog is up does not lose the grant. */
     fun requestVpnConsent(profileId: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -272,8 +204,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** QS tile hand-off: consume the extra once so a recreation does not
-     *  reconnect again, then run the normal connect (consent dialog if needed). */
     private fun handleAutoConnect(i: Intent?) {
         if (i?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) != true) return
         i.removeExtra(EXTRA_AUTO_CONNECT)
@@ -287,21 +217,12 @@ class MainActivity : AppCompatActivity() {
         handleIntentExtras(intent)
     }
 
-    /**
-     * Deep links and launcher shortcuts. A share link opened from a browser
-     * (`wisteria://…`, `vless://…`) is imported through the same bridge path
-     * as the Links tab, then the SPA is told to show the Profiles tab. The
-     * consumed action/URI is cleared so a rotation or a resume does not
-     * import the link twice.
-     */
     private fun handleIntentExtras(intent: Intent?) {
         if (intent == null) return
         val data = intent.data
         if (data != null) {
             intent.data = null
             val uri = data.toString()
-            // Run off the UI thread: parsing + a store write must never
-            // block the first frame.
             Thread {
                 try {
                     val res = bridge.importDeepLink(uri)
@@ -339,7 +260,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** SAF: write the backup the bridge produces into a user-picked file. */
     fun exportBackup() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -359,7 +279,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** SAF: read a backup file the user picked and hand it to the bridge. */
     fun importBackup() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -412,11 +331,6 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /**
-     * Launcher shortcuts: one toggle plus up to two most recent profiles.
-     * Re-registered on every launch (the profile list changes), which is
-     * also how the "recent" ordering stays right.
-     */
     private fun refreshShortcuts() {
         try {
             val icon = androidx.core.graphics.drawable.IconCompat.createWithResource(this, R.mipmap.ic_launcher)
@@ -473,9 +387,6 @@ class MainActivity : AppCompatActivity() {
             if (resultCode == RESULT_OK && id != null) {
                 bridge.onVpnConsentGranted(id)
             } else {
-                // Dismissing the system dialog must not leave the optimistic
-                // "CONNECTING…" screen up: the service never starts in this
-                // case, so push the reset ourselves.
                 EngineHub.appLog("согласие на VPN не выдано")
                 EngineHub.pushEvent("state", WisteriaBridge.staticStatusJson("disconnected", ""))
             }
@@ -484,8 +395,6 @@ class MainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        // The SPA has its own layers (open modals, a non-VPN tab): let the
-        // shim consume Back before the activity finishes over a dialog.
         web.evaluateJavascript("window.__wisteriaBack ? window.__wisteriaBack() : 'false'") { handled ->
             if (handled != "\"true\"") super.onBackPressed()
         }
@@ -498,8 +407,6 @@ class MainActivity : AppCompatActivity() {
         finishAffinity()
     }
 
-    /** Evaluate JS on the UI thread; used by WisteriaBridge.CallAsync() to
-     *  resolve a pending promise without touching the WebView off-thread. */
     fun evalJs(js: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -511,17 +418,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // Remove ONLY this activity's emitter and holder slot: with
-        // restartApp() the successor is already registered when this runs,
-        // and a blanket clear()/null used to kill its event feed.
         emitter?.let { EngineHub.emitters -= it }
         emitter = null
         if (WisteriaBridgeHolder.instance === bridge) {
             WisteriaBridgeHolder.instance = null
         }
-        // The JS interface holds this activity through the bridge; detach it
-        // before the webview dies so a stale page can never reach a dead
-        // activity (rotation recreates the whole pair anyway).
         try {
             web.removeJavascriptInterface("WisteriaAndroid")
             web.destroy()

@@ -24,58 +24,37 @@ import java.net.URL
  */
 class WisteriaBridge(activity: MainActivity) {
 
-    /** The activity is held WEAKLY: connect/ping/subscription work runs on
-     *  long-lived background threads, and a strong reference there outlived
-     *  the destroyed activity on every rotation. appContext survives it. */
     private val activityRef = java.lang.ref.WeakReference(activity)
     private val appContext: Context = activity.applicationContext
 
     private val context: Context get() = appContext
     private val store by lazy { AndroidStore(context) }
 
-    /** The live activity, or null once it is gone. */
     private fun liveActivity(): MainActivity? =
         activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
-    // The profile waiting for the system VPN consent dialog lives in
-    // VpnConsentHolder (process-wide, survives activity recreation).
-    // Cancel clears it: after a reinstall consent is revoked, so «Отмена»
-    // pressed while the dialog is up must not be undone by the user then
-    // granting it.
-
     companion object {
-        /** Mirrors build.gradle's versionName so the version the settings
-         *  screen shows can never disagree with the APK again (the constant
-         *  here stayed "0.4.2" while the app shipped 0.4.6). */
         val VERSION: String = BuildConfig.VERSION_NAME
 
-        /** Shared across Activity recreations so threads never leak on restartApp()/rotation. */
         private val asyncPool = java.util.concurrent.Executors.newFixedThreadPool(4) {
             Thread(it, "wisteria-bridge").apply { isDaemon = true }
         }
 
-        /** Bounded pool for background network I/O (pings, subscription fetches, ext-IP checks),
-         *  kept separate from asyncPool so slow probes never starve fast UI bindings. */
         private val ioPool = java.util.concurrent.Executors.newFixedThreadPool(4) {
             Thread(it, "wisteria-io").apply { isDaemon = true }
         }
         private const val MAX_SUB_BYTES = 4 shl 20
-
-        /** Package-list cache lifetime. A minute keeps the Routing tab
-         *  instant without hiding a just-installed app for long. */
         private const val APPS_TTL_MS = 60_000L
-
-        /** Every "update" now ends on the public release page: Android's
-         *  in-app installer flow (unknown sources + FileProvider + 90 MB
-         *  download in a WebView-hosted app) was removed in favour of the
-         *  browser, which keeps the APK out of the app's own trust boundary. */
         private const val RELEASES_URL = "https://github.com/qqkane/wisteria-app/releases"
 
-        /** Status shape shared with WisteriaVpnService (EngineHub-based).
-         *  startedAt (unix seconds) mirrors the desktop's Status.StartedAt:
-         *  the pushed state events are what the VPN screen renders, and the
-         *  uptime card reads started_at from them. */
-        fun staticStatusJson(state: String, type: String, error: String? = null, startedAt: Long = 0): JSONObject =
+        fun staticStatusJson(
+            state: String,
+            type: String,
+            error: String? = null,
+            startedAt: Long = 0,
+            attempt: Int = 0,
+            lastErr: String = "",
+        ): JSONObject =
             JSONObject()
                 .put("state", state)
                 .put("profile_id", EngineHub.profileId)
@@ -84,9 +63,9 @@ class WisteriaBridge(activity: MainActivity) {
                 .put("started_at", if (startedAt > 0) AndroidStore.epochIso(startedAt) else "")
                 .put("sys_proxy", false)
                 .put("auto_profile", EngineHub.autoProfile)
-                // An Android VPN is always TUN; the frontend shows its
-                // "tun active" note only while this is true when connected.
                 .put("tun", state == "connected")
+                .put("attempt", attempt)
+                .put("last_err", lastErr)
                 .put("error", error ?: JSONObject.NULL)
     }
 
@@ -105,14 +84,6 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
-    /**
-     * Asynchronous entry point. Call() runs on the WebView's JS thread, so a
-     * single slow binding (ListApps enumerating 300 packages, a 15s HTTP
-     * probe, PingProfile) froze the entire UI — including the Cancel button.
-     * CallAsync returns immediately, runs the work on a bounded pool and
-     * resolves the JS promise through window.__wisteriaResolve() on the UI
-     * thread.
-     */
     @JavascriptInterface
     fun CallAsync(reqId: String, name: String, argsJson: String) {
         val json = argsJson.ifBlank { "[]" }
@@ -126,8 +97,6 @@ class WisteriaBridge(activity: MainActivity) {
                 JSONObject().put("__error", msg).toString()
             }
             val act = liveActivity() ?: return@Runnable
-            // reqId and reply are quoted: a JSON string literal is a valid JS
-            // expression, and the shim JSON.parses the reply itself.
             act.evalJs(
                 "window.__wisteriaResolve && window.__wisteriaResolve(" +
                     "${JSONObject.quote(reqId)}, ${JSONObject.quote(reply)})"
@@ -136,8 +105,6 @@ class WisteriaBridge(activity: MainActivity) {
         try {
             asyncPool.execute(task)
         } catch (_: Throwable) {
-            // Pool rejected (process shutting down): answer inline so the
-            // promise still settles instead of hanging the UI forever.
             try { task.run() } catch (_: Throwable) {}
         }
     }
@@ -148,18 +115,17 @@ class WisteriaBridge(activity: MainActivity) {
         // ---- state / logs ----
         "GetState" -> statusJson()
         "GetLogs" -> EngineHub.logsSince(args.optLong(0))
-        "GetCoreHealth" -> EngineHub.lastHealth ?: JSONObject().put("active", false)
+        "GetCoreHealth" -> EngineHub.lastHealth ?: JSONObject()
+            .put("active", false)
+            .put("state", EngineHub.engineState)
+            .put("attempt", EngineHub.retryAttempt)
+            .put("last_err", EngineHub.lastError)
         "GetWisteriaDiag" -> diagJson()
-        // JSON-encode the version string: the frontend's boot chain does
-        // JSON.parse on every reply, and a bare 0.4.2 is not valid JSON.
         "Version" -> JSONObject.quote(VERSION)
         "GetExternalIP" -> externalIP()
 
         // ---- profiles ----
-        "ListProfiles" -> store.listProfiles()
-        // JSON-encode the id: a numeric-only 16-char id (the store can hand
-        // one out) would otherwise arrive in JS as a NUMBER and every
-        // `p.id === S.selected` comparison would fail.
+        "ListProfiles" -> enrichProfiles(store.listProfiles())
         "GetActiveID" -> JSONObject.quote(store.activeId())
         "SetActive" -> { store.setActive(args.getString(0)); null }
         "Connect" -> { connect(args.getString(0)); null }
@@ -198,8 +164,6 @@ class WisteriaBridge(activity: MainActivity) {
         "GetShareLink" -> JSONObject.quote(shareLink(args.getString(0)))
         // ---- logs / backup / system ----
         "ShareLogs" -> { shareLogs(); null }
-        // Share sheet for a profile link / backup text (QR screen and edit
-        // dialog reuse it instead of only copying to the clipboard).
         "ShareText" -> { shareText(args.getString(0), args.optString(1, "Wisteria")); null }
         "ExportBackup" -> { liveActivity()?.exportBackup() ?: throw err("приложение в фоне — откройте его"); null }
         "ImportBackup" -> { liveActivity()?.importBackup() ?: throw err("приложение в фоне — откройте его"); null }
@@ -209,8 +173,6 @@ class WisteriaBridge(activity: MainActivity) {
         "OpenVpnSettings" -> { openVpnSettings(); null }
         "ListApps" -> listApps(args.optBoolean(0, false))
         "ListRuApps" -> listRuApps()
-        // The Логи screen's «Очистить» used to clear only the DOM: the ring
-        // kept growing and came back on the next tab switch.
         "ClearLogs" -> { EngineHub.clearLogs(); null }
         "GetAutostart" -> store.autostart()
         "SetAutostart" -> { store.setAutostart(args.getBoolean(0)); null }
@@ -236,21 +198,18 @@ class WisteriaBridge(activity: MainActivity) {
 
     // ---- state ----
 
-    /** Engine state mapped onto core.Status (the desktop struct). Both
-     *  engines report through Mobile.status(): the sing-box facade shares
-     *  the same status word set as the wisteria engine. */
     fun statusJson(): JSONObject {
-        // The engine library may be unavailable (failed load, stub build):
-        // the UI must still render a disconnected screen instead of every
-        // GetState rejecting and blanking the whole app.
         val engine = try {
             JSONObject(Mobile.status())
         } catch (t: Throwable) {
             JSONObject().put("state", "idle")
         }
         val running = isRunning(engine)
+        val mapped = mapState(engine.optString("state"))
+        val attempt = engine.optInt("attempt", 0)
+        val lastErr = engine.optString("last_err", "")
         val out = JSONObject()
-        out.put("state", mapState(engine.optString("state")))
+        out.put("state", mapped)
         out.put("profile_id", if (running) EngineHub.profileId else "")
         out.put("profile_name", if (running) EngineHub.profileName else "")
         out.put("type", if (running) EngineHub.profileType.ifEmpty { "wisteria" } else "")
@@ -258,7 +217,12 @@ class WisteriaBridge(activity: MainActivity) {
         out.put("started_at", if (since > 0) AndroidStore.epochIso(since) else "")
         out.put("sys_proxy", false)
         out.put("auto_profile", EngineHub.autoProfile)
-        out.put("tun", running)
+        out.put("tun", mapped == "connected")
+        out.put("attempt", attempt)
+        out.put("last_err", lastErr)
+        if (mapped == "connecting" && lastErr.isNotEmpty()) {
+            out.put("error", lastErr)
+        }
         if (running) {
             out.put("socks_addr", engine.optString("endpoint"))
         }
@@ -266,10 +230,10 @@ class WisteriaBridge(activity: MainActivity) {
     }
 
     private fun isRunning(engine: JSONObject): Boolean =
-        engine.optString("state") in setOf("connecting", "connected", "retrying")
+        engine.optString("state") in setOf("connecting", "connected", "retrying", "no_network")
 
     private fun mapState(s: String): String = when (s) {
-        "connecting", "retrying" -> "connecting"
+        "connecting", "retrying", "no_network" -> "connecting"
         "connected" -> "connected"
         else -> "disconnected"
     }
@@ -283,9 +247,6 @@ class WisteriaBridge(activity: MainActivity) {
             store.profile(id) ?: throw err("профиль не найден")
         }
         store.setActive(id)
-        // VpnService.prepare(context) is the non-null-safe overload: it does
-        // not need the activity, and the consent dialog itself is launched on
-        // the UI thread by the activity when it is still alive.
         val consent = VpnService.prepare(context)
         if (consent != null) {
             VpnConsentHolder.pendingId = id
@@ -304,16 +265,10 @@ class WisteriaBridge(activity: MainActivity) {
         try {
             context.startForegroundService(intent)
         } catch (t: Throwable) {
-            // Android 12+ refuses background FGS starts; the UI must see
-            // the failure instead of sitting on the optimistic connecting
-            // screen forever.
             EngineHub.appLog("запуск VPN-сервиса: ${t.message}")
-            // staticStatusJson(state, type, error): the message belongs in
-            // `error`, not in `type` — the old call put it in `type` and left
-            // the VPN screen's red box empty.
             EngineHub.pushEvent(
                 "state",
-                WisteriaBridge.staticStatusJson(
+                staticStatusJson(
                     "disconnected", "", error = "откройте приложение и повторите подключение",
                 ),
             )
@@ -321,16 +276,15 @@ class WisteriaBridge(activity: MainActivity) {
     }
 
     private fun disconnect() {
-        VpnConsentHolder.pendingId = null // «Отмена» beats a later grant of the dialog
+        VpnConsentHolder.pendingId = null
         context.startService(
             Intent(context, WisteriaVpnService::class.java)
                 .setAction(WisteriaVpnService.ACTION_DISCONNECT)
         )
     }
 
-    /** Called by the activity after the VPN consent dialog resolved OK. */
     fun onVpnConsentGranted(profileId: String) {
-        if (VpnConsentHolder.pendingId != profileId) { // canceled meanwhile
+        if (VpnConsentHolder.pendingId != profileId) {
             VpnConsentHolder.pendingId = null
             return
         }
@@ -346,8 +300,6 @@ class WisteriaBridge(activity: MainActivity) {
         val fields = p.optJSONObject("fields") ?: JSONObject().also { p.put("fields", it) }
         if (preset.isEmpty()) fields.remove("preset") else fields.put("preset", preset)
         store.updateProfile(p)
-        // The preset is baked into the engine config at connect time: a live
-        // session must be rebuilt for the change to mean anything.
         if (id == EngineHub.profileId && running()) {
             EngineHub.appLog("пресет изменён — переподключение")
             reconnectService()
@@ -355,9 +307,6 @@ class WisteriaBridge(activity: MainActivity) {
     }
 
     private fun deleteProfile(id: String) {
-        // running(), not a bare JSONObject(Mobile.status()): the native
-        // library may be unavailable and Mobile.status() then throws straight
-        // through the bridge instead of a clean refusal.
         if (id == EngineHub.profileId && running()) {
             throw err("профиль подключён — сначала отключитесь")
         }
@@ -366,9 +315,6 @@ class WisteriaBridge(activity: MainActivity) {
         pushProfiles()
     }
 
-    /** Same rule as the desktop: refuse while a profile of this
-     *  subscription is actually running. A merely selected profile does
-     *  not block the delete (the old active-based guard did). */
     private fun deleteSubscription(id: String) {
         val running = EngineHub.profileId
         if (running.isNotEmpty() && running()) {
@@ -387,23 +333,49 @@ class WisteriaBridge(activity: MainActivity) {
 
     private fun pingProfile(id: String) {
         val p = store.profile(id) ?: throw err("профиль не найден")
-        // The dial itself takes seconds; on the bridge thread it would
-        // freeze the whole UI (same class as the subscription fetch).
         ioPool.execute {
             val lat = pingOne(p)
-            // Store the latency by itself: a whole-profile replace used to
-            // revert edits made while the ping was in flight (preset change).
             store.updateProfileLatency(id, lat)
             pushProfiles()
         }
     }
 
+    private fun enrichProfiles(arr: JSONArray): JSONArray {
+        for (i in 0 until arr.length()) {
+            val p = arr.getJSONObject(i)
+            if (p.optString("type") == "wisteria" && p.optString("client_pub").isEmpty()) {
+                val priv = p.optString("client_priv")
+                if (priv.isNotEmpty()) {
+                    try {
+                        val pub = Mobile.myPublicKey(priv)
+                        if (pub.isNotEmpty()) p.put("client_pub", pub)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+        return arr
+    }
+
     private fun addLinks(text: String): JSONObject {
+        var subCount = 0
         val added = JSONArray()
         val errors = JSONArray()
         for (rawLine in text.split("\n")) {
             val line = rawLine.trim()
-            if (line.isEmpty()) continue
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+            if (line.startsWith("http://") || line.startsWith("https://")) {
+                try {
+                    val sub = store.addSub(line)
+                    if (sub != null) {
+                        subCount++
+                        fetchSubAsync(sub)
+                    }
+                } catch (e: Exception) {
+                    errors.put(JSONObject().put("line", shorten(maskUrl(line))).put("error", e.message ?: "ошибка подписки"))
+                }
+                continue
+            }
             if (!line.contains("://")) continue
             if (SingboxLinks.handles(line)) {
                 try {
@@ -424,9 +396,17 @@ class WisteriaBridge(activity: MainActivity) {
                 val entries = JSONArray(Mobile.parseLinks(line))
                 for (j in 0 until entries.length()) {
                     val entry = entries.getJSONObject(j)
-                    if (entry.optString("key").isEmpty()) {
-                        errors.put(JSONObject().put("line", shorten(line)).put("error", "приглашение без ключа: Android-версия работает по ссылкам с ключом (Ссылка клиенту в панели)"))
-                        continue
+                    val rawKey = entry.optString("key").trim()
+                    val isInvite = rawKey.isEmpty()
+                    val clientPriv: String
+                    val clientPub: String
+                    if (isInvite) {
+                        val kp = JSONObject(Mobile.generateKeypair())
+                        clientPriv = kp.optString("priv")
+                        clientPub = kp.optString("pub")
+                    } else {
+                        clientPriv = rawKey
+                        clientPub = try { Mobile.myPublicKey(rawKey) } catch (_: Throwable) { "" }
                     }
                     val servers = entry.optJSONArray("servers")
                     if (servers == null || servers.length() == 0) {
@@ -441,12 +421,23 @@ class WisteriaBridge(activity: MainActivity) {
                         .put("host", host)
                         .put("port", port)
                         .put("raw", line)
-                        .put("client_priv", entry.optString("key"))
+                        .put("client_priv", clientPriv)
+                        .put("client_pub", clientPub)
+                        .put("invite", isInvite)
                         .put("servers", servers)
                         .put("latency_ms", 0)
-                    // Wave 4: the parsed rows carry the per-server TLS keys —
-                    // mirror the primary row onto the profile (badge + store
-                    // validation). Rows were validated by mobile.ParseLinks.
+                    val fields = JSONObject()
+                    val lvl = entry.optString("lvl").trim()
+                    if (lvl in listOf("fast", "balance", "stealth")) {
+                        fields.put("preset", lvl)
+                    }
+                    entry.optJSONObject("obf")?.let { obf ->
+                        for (k in listOf("min_pad", "max_pad", "mimic", "obf_mu", "obf_sigma")) {
+                            val v = obf.optString(k).trim()
+                            if (v.isNotEmpty()) fields.put(k, v)
+                        }
+                    }
+                    if (fields.length() > 0) p.put("fields", fields)
                     TlsTransport.applyPrimaryTls(p, servers)
                     val saved = store.addProfile(p)
                     if (saved != null) added.put(saved)
@@ -459,7 +450,7 @@ class WisteriaBridge(activity: MainActivity) {
             EngineHub.appLog("импорт: профилей ${added.length()}")
             pushProfiles()
         }
-        return JSONObject().put("added", added).put("errors", errors)
+        return JSONObject().put("subscriptions", subCount).put("added", added).put("errors", errors)
     }
 
     private fun addManual(o: JSONObject): JSONObject {
@@ -470,13 +461,7 @@ class WisteriaBridge(activity: MainActivity) {
         val host = o.optString("host").trim()
         val port = o.optInt("port", 0)
         if (host.isEmpty() || port <= 0) throw err("укажите адрес и порт сервера")
-        // Wave 4 TLS transport: "tcp" from the form is normalized onto the
-        // absent default by the store choke point; here it only decides the
-        // dedup identity — a bare-tcp and a TLS profile on the same
-        // host:port are different endpoints and may coexist.
         val tls = o.optString("transport").trim() == "tls"
-        // Manual profiles carry no raw link, so addProfile's raw-dedup
-        // never fires for them — compare by type+host+port explicitly.
         val existing = store.listProfiles()
         for (i in 0 until existing.length()) {
             val p = existing.getJSONObject(i)
@@ -500,12 +485,10 @@ class WisteriaBridge(activity: MainActivity) {
             .put("host", host)
             .put("port", port)
             .put("client_priv", keypair.optString("priv"))
+            .put("client_pub", keypair.optString("pub"))
+            .put("invite", priv.isEmpty())
             .put("latency_ms", 0)
         fields.optString("pub").takeIf { it.isNotEmpty() }?.let { p.put("pub", it) }
-        // Wisteria obfuscation knobs from the manual form. They ride the
-        // profile's `fields` object (same shape the desktop saves and
-        // WisteriaVpnService.presetOf() reads), otherwise the manual form
-        // silently dropped every value the user typed.
         val obs = JSONObject()
         for (key in listOf("min_pad", "max_pad", "mimic", "obf_mu", "obf_sigma")) {
             val v = fields.optString(key).trim()
@@ -517,10 +500,6 @@ class WisteriaBridge(activity: MainActivity) {
             }
         }
         if (obs.length() > 0) p.put("fields", obs)
-        // TLS fields ride the payload top-level (the select always sends
-        // "tcp"/"tls"; the SNI and the checkbox only matter with TLS).
-        // Validation+canonicalization happen in addProfile → normalizeTls:
-        // a bad SNI or sni/insecure-without-tls comes back as an error.
         o.optString("transport").takeIf { it.isNotEmpty() }?.let { p.put("transport", it) }
         o.optString("tls_sni").takeIf { it.isNotEmpty() }?.let { p.put("tls_sni", it.trim()) }
         if (o.optBoolean("tls_insecure")) p.put("tls_insecure", true)
@@ -545,18 +524,11 @@ class WisteriaBridge(activity: MainActivity) {
         return sub
     }
 
-    /** The fetch (up to 15s of blocking HTTP) must never run on the bridge
-     *  thread: a @JavascriptInterface call holds the WebView's JS thread,
-     *  so the whole UI — including the Cancel button — freezes meanwhile.
-     *  Runs in its own thread and reports through the "profiles" event. */
     private fun fetchSubAsync(sub: JSONObject) {
         ioPool.execute {
             try {
                 fetchIntoSub(sub)
             } catch (t: Throwable) {
-                // Throwable, not Exception: an Error (OOM on a huge body, an
-                // android.util.AndroidRuntimeException from a stub) on this
-                // bare thread would kill the whole process.
                 val msg = t.message ?: t.javaClass.simpleName
                 try {
                     sub.put("error", msg)
@@ -569,19 +541,16 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
-    /** Fetches the subscription body, parses every link (wisteria and
-     *  sing-box protocols) and replaces exactly this subscription's
-     *  profiles, keeping the client keys of endpoints seen before (the
-     *  desktop merge rule). */
     private fun fetchIntoSub(sub: JSONObject): JSONObject {
-        val res = httpGetWithHeaders(sub.optString("url"), MAX_SUB_BYTES, 15_000)
+        // Bypass a non-connected/reconnecting TUN interface so subscriptions can
+        // refresh and pull fresh mirrors even when the active server is down.
+        val bypassTun = EngineHub.engineState != "connected"
+        val res = httpGetWithHeaders(sub.optString("url"), MAX_SUB_BYTES, 15_000, usePhysicalNet = bypassTun)
         val text = decodeSubBody(res.body)
         if (SubscriptionMeta.looksLikeHtml(text)) {
             throw err("сервер вернул HTML-страницу вместо списка ссылок — подписка не изменена")
         }
 
-        // sing-box protocol lines never reach Mobile.parseLinks; pull them
-        // out first and hand Mobile only the rest (wisteria invites).
         val sbProfiles = mutableListOf<JSONObject>()
         val rest = StringBuilder()
         for (rawLine in text.split("\n")) {
@@ -595,8 +564,6 @@ class WisteriaBridge(activity: MainActivity) {
                 rest.append(rawLine).append("\n")
             }
         }
-        // A sub with no wisteria lines (or plain junk in the mix) must not
-        // lose the sing-box profiles extracted above.
         val entries = try {
             if (rest.isNotBlank()) JSONArray(Mobile.parseLinks(rest.toString())) else JSONArray()
         } catch (e: Exception) {
@@ -604,16 +571,10 @@ class WisteriaBridge(activity: MainActivity) {
             JSONArray()
         }
 
-        // Nothing parseable at all: the body is junk (or every line was an
-        // invite without a key). Deleting the old profiles now would leave
-        // the user with an empty subscription and no way back.
         if (sbProfiles.isEmpty() && entries.length() == 0) {
             throw err("в подписке не найдено ни одной рабочей ссылки — профили сохранены")
         }
 
-        // Everything parsed: apply the response metadata before touching the
-        // profiles, so the row shows the real name/counters even if the merge
-        // below hits the store's dedup.
         SubscriptionMeta.apply(sub, res.headers)
 
         val old = JSONArray()
@@ -623,17 +584,18 @@ class WisteriaBridge(activity: MainActivity) {
             if (p.optString("sub_id") == sub.optString("id")) old.put(p)
         }
         val keyByEndpoint = HashMap<String, String>()
+        val presetByEndpoint = HashMap<String, String>()
         for (i in 0 until old.length()) {
             val p = old.getJSONObject(i)
+            val ep = p.optString("host") + ":" + p.optInt("port")
             if (p.optString("client_priv").isNotEmpty()) {
-                keyByEndpoint[p.optString("host") + ":" + p.optInt("port")] = p.optString("client_priv")
+                keyByEndpoint[ep] = p.optString("client_priv")
+            }
+            val prevPreset = p.optJSONObject("fields")?.optString("preset").orEmpty()
+            if (prevPreset.isNotEmpty()) {
+                presetByEndpoint[ep] = prevPreset
             }
         }
-        // The active profile survives the wipe below (deleting a running
-        // profile would orphan the live engine). Re-adding its endpoint
-        // from the fresh body would duplicate it (wisteria entries carry
-        // no raw link, so the store's raw-dedup never fires), so the
-        // matching entry is skipped instead.
         val activeId = store.activeId()
         var keptActiveEndpoint: String? = null
         var keptActiveBoxKey: String? = null
@@ -641,9 +603,6 @@ class WisteriaBridge(activity: MainActivity) {
             val p = old.getJSONObject(i)
             if (p.optString("id") == activeId && activeId.isNotEmpty()) {
                 keptActiveEndpoint = p.optString("host") + ":" + p.optInt("port")
-                // sing-box profiles: dedup by endpoint+type as well, or a
-                // refreshed link with changed parameters (new uuid/password,
-                // same server) added a second row next to the running one.
                 keptActiveBoxKey = p.optString("type") + "|" + keptActiveEndpoint
                 break
             }
@@ -654,16 +613,30 @@ class WisteriaBridge(activity: MainActivity) {
             if (p.optString("id") != activeId) store.deleteProfile(p.optString("id"))
         }
 
-        // The preserved active profile is part of the subscription: count it,
-        // otherwise the row says "3 профиля" next to 4 visible rows.
         var count = if (keptActiveEndpoint != null) 1 else 0
         for (j in 0 until entries.length()) {
             val entry = entries.getJSONObject(j)
-            if (entry.optString("key").isEmpty()) continue // invites: unusable on Android
             val servers = entry.optJSONArray("servers") ?: continue
             if (servers.length() == 0) continue
             val (host, port) = splitEndpoint(servers.getJSONObject(0).optString("endpoint")) ?: continue
-            if (keptActiveEndpoint != null && keptActiveEndpoint == host + ":" + port) continue
+            val ep = "$host:$port"
+            if (keptActiveEndpoint != null && keptActiveEndpoint == ep) continue
+            val rawKey = entry.optString("key").trim()
+            val savedPriv = keyByEndpoint[ep].orEmpty()
+            val isInvite = rawKey.isEmpty()
+            val clientPriv: String
+            val clientPub: String
+            if (savedPriv.isNotEmpty()) {
+                clientPriv = savedPriv
+                clientPub = try { Mobile.myPublicKey(savedPriv) } catch (_: Throwable) { "" }
+            } else if (!isInvite) {
+                clientPriv = rawKey
+                clientPub = try { Mobile.myPublicKey(rawKey) } catch (_: Throwable) { "" }
+            } else {
+                val kp = JSONObject(Mobile.generateKeypair())
+                clientPriv = kp.optString("priv")
+                clientPub = kp.optString("pub")
+            }
             val p = JSONObject()
                 .put("name", entry.optString("name").ifEmpty { host })
                 .put("type", "wisteria")
@@ -671,11 +644,16 @@ class WisteriaBridge(activity: MainActivity) {
                 .put("port", port)
                 .put("raw", "")
                 .put("sub_id", sub.optString("id"))
-                .put("client_priv", keyByEndpoint[host + ":" + port] ?: entry.optString("key"))
+                .put("client_priv", clientPriv)
+                .put("client_pub", clientPub)
+                .put("invite", isInvite)
                 .put("servers", servers)
                 .put("latency_ms", 0)
-            // Wave 4: mirror the primary row's TLS keys onto the profile
-            // (same rule as addLinks; rows were validated by ParseLinks).
+            val linkLvl = entry.optString("lvl").trim().takeIf { it in listOf("fast", "balance", "stealth") }
+            val effPreset = presetByEndpoint[ep] ?: linkLvl
+            if (!effPreset.isNullOrEmpty()) {
+                p.put("fields", JSONObject().put("preset", effPreset))
+            }
             TlsTransport.applyPrimaryTls(p, servers)
             store.addProfile(p)?.let { count++ }
         }
@@ -707,7 +685,7 @@ class WisteriaBridge(activity: MainActivity) {
                     val sub = store.addSub(line)
                     if (sub != null) {
                         subCount++
-                        fetchSubAsync(sub) // fetch off the bridge thread
+                        fetchSubAsync(sub)
                     }
                 } catch (e: Exception) {
                     EngineHub.appLog("подписка ${maskUrl(line)}: ${e.message}")
@@ -721,9 +699,6 @@ class WisteriaBridge(activity: MainActivity) {
         return res.put("subscriptions", subCount)
     }
 
-    // Clipboard writes must happen on the UI thread: @JavascriptInterface calls
-    // arrive on a private WebView thread, and Android 10+ only honours the write
-    // from the focused activity.
     private fun copyToClipboard(text: String) {
         if (text.isEmpty()) return
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
@@ -738,19 +713,12 @@ class WisteriaBridge(activity: MainActivity) {
 
     // ---- external IP / diag ----
 
-    // A @JavascriptInterface call is synchronous for the WebView JS thread:
-    // a slow reply freezes the whole UI (this is what "приложение зависло"
-    // was — a 10s HTTP probe through a dead tunnel on every vpn render).
-    // The check therefore always runs on its own thread and reports through
-    // the "extip" event; the bridge call itself returns immediately.
     private val extIpChecking = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun requestExtIP() {
         if (!extIpChecking.compareAndSet(false, true)) return
         ioPool.execute {
             try {
-                // Mirrors in turn: a single slow or throttled checker (ipify
-                // in particular) used to leave the IP card empty forever.
                 val mirrors = listOf(
                     "https://api.ipify.org",
                     "https://ipinfo.io/ip",
@@ -778,10 +746,6 @@ class WisteriaBridge(activity: MainActivity) {
 
     private fun externalIP(): String {
         if (!isRunning(JSONObject(Mobile.status()))) throw err("нет активного подключения")
-        // split_mode "only" means Wisteria itself is NOT in the tunnel (the
-        // app is never added to addAllowedApplication). Any IP probe we make
-        // therefore reports the real ISP address while the UI calls it
-        // "protected" — say so instead of lying.
         if (store.settings().optString("split_mode") == "only") {
             EngineHub.pushEvent(
                 "extip",
@@ -792,14 +756,12 @@ class WisteriaBridge(activity: MainActivity) {
             return ""
         }
         requestExtIP()
-        return "" // the result arrives via the "extip" event
+        return ""
     }
 
     fun onConnectedCheckIP() {
         val s = store.settings()
         if (!s.optBoolean("check_ext_ip", true)) return
-        // In "only" mode the app itself is outside the tunnel: the probe
-        // would report the real ISP address as if it were the exit IP.
         if (s.optString("split_mode") == "only") return
         requestExtIP()
     }
@@ -820,13 +782,6 @@ class WisteriaBridge(activity: MainActivity) {
         return out
     }
 
-    /** The diagnostics page chips (best RTT / reachable servers) are computed
-     *  from the WServerStat list the desktop core fills in; the mobile engine
-     *  has no such report, so synthesize it from the active profile: one row
-     *  per configured endpoint. The engine reports the endpoint it is
-     *  ACTUALLY connected to in status.endpoint (socks_addr here) — with a
-     *  multi-server profile that is not servers[0], and the old code marked
-     *  servers[0] reachable no matter which mirror carried the session. */
     private fun diagServersJson(st: JSONObject): JSONArray {
         if (st.optString("state") == "disconnected") return JSONArray()
         val prof = store.profile(EngineHub.profileId) ?: return JSONArray()
@@ -841,7 +796,7 @@ class WisteriaBridge(activity: MainActivity) {
                 if (ep.isNotEmpty()) endpoints.add(ep)
             }
         }
-        if (primary.isNotEmpty()) endpoints.add(primary) // sing-box profiles (no servers array) land here
+        if (primary.isNotEmpty()) endpoints.add(primary)
         if (activeEndpoint.isNotEmpty()) endpoints.add(activeEndpoint)
         val out = JSONArray()
         for (ep in endpoints) {
@@ -859,14 +814,7 @@ class WisteriaBridge(activity: MainActivity) {
         return out
     }
 
-    // ---- helpers ----
-
     // ---- live traffic ----
-    // TrafficStats counters are process-wide and monotonic; the bridge keeps
-    // the baseline of the current session and the previous sample, so the UI
-    // can show "down/up now" plus "transferred this session". Everything
-    // degrades to zeros when the OS reports UNSUPPORTED (some emulators and
-    // vendor ROMs do).
     private var trafficSessionKey = ""
     private var trafficBaseRx = -1L
     private var trafficBaseTx = -1L
@@ -904,7 +852,6 @@ class WisteriaBridge(activity: MainActivity) {
         return if (total >= 0) total else -1L
     }
 
-    /** {rx_speed, tx_speed (bytes/s), rx_total, tx_total (bytes), ok} */
     private fun trafficStats(): JSONObject {
         val now = System.currentTimeMillis()
         val st = try { JSONObject(Mobile.status()) } catch (_: Throwable) { JSONObject() }
@@ -921,10 +868,6 @@ class WisteriaBridge(activity: MainActivity) {
                 .put("rx_speed", 0).put("tx_speed", 0)
                 .put("rx_total", 0).put("tx_total", 0)
         }
-        // A new engine session invalidates every counter baseline. The
-        // mobile status has no monotonic "since" counter; started_at is the
-        // per-session wall clock, so a reconnect with the same profile still
-        // starts a fresh total.
         val key = EngineHub.profileId + "@" + st.optString("started_at", st.optString("since", ""))
         val rx = rxBytes()
         val tx = txBytes()
@@ -953,8 +896,6 @@ class WisteriaBridge(activity: MainActivity) {
             .put("tx_total", if (tx >= 0 && trafficBaseTx >= 0) (tx - trafficBaseTx).coerceAtLeast(0) else 0)
     }
 
-    /** Real end-to-end check through the tunnel: a 204 from gstatic proves
-     *  DNS, TCP and TLS all work over the established session. */
     private fun testTunnel(): JSONObject {
         val started = System.nanoTime()
         return try {
@@ -982,8 +923,6 @@ class WisteriaBridge(activity: MainActivity) {
     // ---- ping all / edit / share ----
 
     private fun pingOne(p: JSONObject): Long = try {
-        // Hysteria2/TUIC are QUIC/UDP: no TCP port to probe, so a failed
-        // connect here would mark a healthy node as dead.
         val type = p.optString("type")
         if (type == "hysteria2" || type == "tuic") {
             0L
@@ -996,9 +935,6 @@ class WisteriaBridge(activity: MainActivity) {
         -1L
     }
 
-    /** Every profile pinged with a bounded pool (6 workers): a sequential
-     *  pass over 30 profiles is a minute of dead UI, an unbounded one hammers
-     *  the radio and the servers. */
     private fun pingAllProfiles(): JSONArray {
         val list = store.listProfiles()
         val n = list.length()
@@ -1033,9 +969,6 @@ class WisteriaBridge(activity: MainActivity) {
         return out
     }
 
-    /** Rename + endpoint + wisteria TLS fields. Only the keys present in the
-     *  payload are touched, so an old UI cannot erase a field it does not
-     *  know about. */
     private fun editProfile(o: JSONObject): JSONObject {
         val id = o.optString("id")
         val p = store.profile(id) ?: throw err("профиль не найден")
@@ -1045,9 +978,6 @@ class WisteriaBridge(activity: MainActivity) {
         if (host.isNotEmpty()) p.put("host", host)
         val port = o.optInt("port", 0)
         if (port in 1..65535) p.put("port", port)
-        // A bundle profile stores the whole mirror list and the engine dials
-        // THAT, not host/port: without rewriting servers[0] an edit was a
-        // no-op for the live engine (and for the row the card displays).
         val servers = p.optJSONArray("servers")
         if (servers != null && servers.length() > 0) {
             val row = servers.getJSONObject(0)
@@ -1065,9 +995,6 @@ class WisteriaBridge(activity: MainActivity) {
                 if (o.optBoolean("tls_insecure")) row.put("tls_insecure", true) else row.remove("tls_insecure")
             }
             p.put("servers", servers)
-            // The profile-level TLS keys mirror the primary row (see
-            // applyPrimaryTls); rebuild them so the badge and the store
-            // validation match what the engine will dial.
             p.remove("transport")
             p.remove("tls_sni")
             p.remove("tls_insecure")
@@ -1077,12 +1004,9 @@ class WisteriaBridge(activity: MainActivity) {
             if (o.has("tls_sni")) p.put("tls_sni", o.optString("tls_sni").trim())
             if (o.has("tls_insecure")) p.put("tls_insecure", o.optBoolean("tls_insecure"))
         }
-        // Same validation choke point as every import path.
         TlsTransport.normalizeTls(p)
         store.updateProfile(p)
         EngineHub.appLog("профиль «${p.optString("name")}» изменён")
-        // A live session keeps the config it started with: rebuild it so the
-        // edit is not a no-op until the next manual reconnect.
         if (id == EngineHub.profileId && running()) {
             EngineHub.appLog("профиль активен — переподключение")
             reconnectService()
@@ -1091,10 +1015,6 @@ class WisteriaBridge(activity: MainActivity) {
         return p
     }
 
-    /** The original share link. Profiles imported from a link keep it in
-     *  `raw`; manual and subscription profiles have none (a wisteria link
-     *  carries the client key, which is why the store keeps raw instead of
-     *  reconstructing it). */
     private fun shareLink(id: String): String {
         val p = store.profile(id) ?: throw err("профиль не найден")
         val raw = p.optString("raw")
@@ -1145,9 +1065,6 @@ class WisteriaBridge(activity: MainActivity) {
         return text
     }
 
-    /** Everything worth restoring: profiles, subscriptions, settings. The
-     *  client keys live inside the profiles, so this file IS a credential —
-     *  the UI says as much. */
     internal fun backupJson(): String {
         val out = JSONObject()
             .put("format", "wisteria-android-backup")
@@ -1162,8 +1079,6 @@ class WisteriaBridge(activity: MainActivity) {
         return out.toString(2)
     }
 
-    /** Restores a backup produced by backupJson(). Field names match the
-     *  store's own JSON, so old data keeps working. Returns a summary. */
     internal fun restoreBackup(text: String): JSONObject {
         val o = try {
             JSONObject(text)
@@ -1177,10 +1092,6 @@ class WisteriaBridge(activity: MainActivity) {
         val subs = o.optJSONArray("subs") ?: JSONArray()
         var pAdd = 0
         var sAdd = 0
-        // Profiles reference their subscription by id. addSub() mints a new
-        // id (and returns null for a URL that is already stored), so the
-        // backup's ids must be remapped — otherwise every restored profile
-        // pointed at a sub row that does not exist and landed in "manual".
         val subIdMap = HashMap<String, String>()
         for (i in 0 until subs.length()) {
             val s = subs.getJSONObject(i)
@@ -1189,7 +1100,6 @@ class WisteriaBridge(activity: MainActivity) {
             val oldId = s.optString("id")
             val created = store.addSub(url)
             if (created == null) {
-                // Already stored: reuse the existing row's id.
                 val all = store.listSubs()
                 for (j in 0 until all.length()) {
                     val ex = all.getJSONObject(j)
@@ -1202,7 +1112,6 @@ class WisteriaBridge(activity: MainActivity) {
             }
             s.put("id", created.optString("id"))
             if (oldId.isNotEmpty()) subIdMap[oldId] = created.optString("id")
-            // Keep the backup's name/counters on the freshly created row.
             store.updateSub(s)
             sAdd++
         }
@@ -1214,14 +1123,11 @@ class WisteriaBridge(activity: MainActivity) {
             try {
                 if (store.addProfile(p) != null) pAdd++
             } catch (_: Throwable) {
-                // A profile whose TLS combo no longer validates is skipped,
-                // not fatal: the rest of the backup still restores.
             }
         }
         if (o.has("settings")) {
             val cur = store.settings()
             val src = o.optJSONObject("settings") ?: JSONObject()
-            // Only known keys: an old backup must not inject new ones.
             src.keys().forEach { k -> if (cur.has(k)) cur.put(k, src.opt(k)) }
             store.saveSettings(cur)
         }
@@ -1248,9 +1154,6 @@ class WisteriaBridge(activity: MainActivity) {
     private fun openBatterySettings() {
         val intent = Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        // Some ROMs rename/remove the list; the per-app request dialog is the
-        // fallback (it needs the REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-        // permission, which the manifest declares).
         try {
             context.startActivity(intent)
         } catch (_: Throwable) {
@@ -1280,7 +1183,6 @@ class WisteriaBridge(activity: MainActivity) {
         EngineHub.pushEvent("profiles", null)
     }
 
-    /** TCP connect RTT for sing-box-protocol profiles (no engine ping). */
     private fun tcpPing(host: String, port: Int): Long {
         val start = System.nanoTime()
         java.net.Socket().use { s ->
@@ -1295,17 +1197,11 @@ class WisteriaBridge(activity: MainActivity) {
         return if (port > 0) "$host:$port" else host
     }
 
-    /** Subscription URLs commonly carry an auth token in the query; keep
-     *  it out of the log ring the Логи screen shows. */
     private fun maskUrl(u: String): String = u.substringBefore('?').substringBefore('#')
 
-    /** Import-error lines are shown verbatim in the errors box; a full
-     *  wisteria:// line would carry the whole client key there. The
-     *  desktop caps at the same 42 chars. */
     private fun shorten(s: String): String =
         if (s.length <= 42) s else s.take(42) + "…"
 
-    /** host:port → (host, port); null when the endpoint is unusable. */
     private fun splitEndpoint(ep: String): Pair<String, Int>? {
         val idx = ep.lastIndexOf(':')
         if (idx <= 0 || idx == ep.length - 1) return null
@@ -1318,11 +1214,6 @@ class WisteriaBridge(activity: MainActivity) {
 
     // ---- split tunnel / live reconnect ----
 
-    /** Installed apps for the per-app split-tunnel picker: launchable apps
-     *  plus user-installed ones, minus ourselves. The manifest <queries>
-     *  (MAIN/LAUNCHER) makes them visible under Android 11+ package rules.
-     *  Cached: enumerating ~300 packages is the single slowest binding the
-     *  Routing tab touches, and the list only changes on install/uninstall. */
     @Volatile
     private var appsCache: JSONArray? = null
 
@@ -1355,7 +1246,6 @@ class WisteriaBridge(activity: MainActivity) {
         false
     }
 
-    /** The RU bypass preset: only packages present on this device. */
     private fun listRuApps(): JSONArray {
         val out = JSONArray()
         for ((pkg, label) in RuApps.installed(context)) {
@@ -1364,7 +1254,6 @@ class WisteriaBridge(activity: MainActivity) {
         return out
     }
 
-    /** Effective preset of the running profile: per-profile wins over global. */
     private fun effPreset(s: JSONObject): String {
         val per = store.profile(EngineHub.profileId)
             ?.optJSONObject("fields")?.optString("preset").orEmpty()
@@ -1372,8 +1261,6 @@ class WisteriaBridge(activity: MainActivity) {
         return when (v) { "fast", "balance", "stealth" -> v; else -> "stealth" }
     }
 
-    /** Tunnel-shaping settings only apply to a fresh VpnService.Builder:
-     *  when any of them changes under a live session, rebuild it. */
     private fun maybeReconnect(old: JSONObject, next: JSONObject) {
         if (!running()) return
         val splitChanged =
@@ -1384,9 +1271,6 @@ class WisteriaBridge(activity: MainActivity) {
             old.optBoolean("no_bypass_ru", false) != next.optBoolean("no_bypass_ru", false) ||
                 old.optString("wisteria_direct_cidrs") != next.optString("wisteria_direct_cidrs")
         val presetChanged = effPreset(old) != effPreset(next)
-        // sing-box bakes its whole routing/DNS/tun block into the config it
-        // was started with: changing any of these used to take effect only
-        // after a manual reconnect, which read as "the toggle does nothing".
         val boxSettings = listOf(
             "bypass_lan", "route_direct", "route_block", "remote_dns",
             "log_level", "tun_stack", "tun_strict_route",
@@ -1402,9 +1286,6 @@ class WisteriaBridge(activity: MainActivity) {
     private fun reconnectService() {
         val intent = Intent(context, WisteriaVpnService::class.java)
             .setAction(WisteriaVpnService.ACTION_RECONNECT)
-        // A live session means the service is already in the foreground, so
-        // a plain startService is enough here; the FGS path is only a
-        // fallback for vendor ROMs that refuse a background startService.
         try {
             context.startService(intent)
         } catch (t: Throwable) {
@@ -1416,7 +1297,6 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
-    /** QS-tile fallback: connect the active profile, consent dialog if needed. */
     fun connectActive() {
         val id = store.activeId()
         if (id.isEmpty()) {
@@ -1426,8 +1306,6 @@ class WisteriaBridge(activity: MainActivity) {
         connect(id)
     }
 
-    /** Deep link (wisteria://…, vless://… opened from a browser/manifest):
-     *  same import path as the Links tab. */
     fun importDeepLink(uri: String): JSONObject {
         val blank = JSONObject().put("added", JSONArray()).put("errors", JSONArray())
         if (uri.isBlank()) return blank
@@ -1437,7 +1315,6 @@ class WisteriaBridge(activity: MainActivity) {
         return res
     }
 
-    /** Launcher shortcut «Connect/Disconnect»: mirrors the QS tile. */
     fun toggleFromShortcut() {
         if (running()) {
             disconnect()
@@ -1446,7 +1323,6 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
-    /** Launcher shortcut for a specific profile. */
     fun connectFromShortcut(id: String) {
         if (store.profile(id) == null) {
             EngineHub.appLog("ярлык: профиль больше не существует")
@@ -1457,7 +1333,6 @@ class WisteriaBridge(activity: MainActivity) {
 
     // ---- app self-update: APK from the public GitHub release ----
 
-    /** Numeric per-segment comparison of dotted versions ("1.1.16"). */
     private fun cmpVersions(a: String, b: String): Int {
         val pa = a.trim().removePrefix("v").split(".")
         val pb = b.trim().removePrefix("v").split(".")
@@ -1475,9 +1350,6 @@ class WisteriaBridge(activity: MainActivity) {
     private fun checkAppUpdate(): JSONObject {
         val rel = latestAppRelease()
         val latest = rel.optString("tag_name", "").removePrefix("v")
-        // The release page is the only update channel now; the APK asset is
-        // optional here (a tag published before the Android job finished
-        // still has a usable release page).
         val htmlUrl = rel.optString("html_url", "").ifEmpty {
             if (latest.isNotEmpty()) "$RELEASES_URL/tag/v$latest" else "$RELEASES_URL/latest"
         }
@@ -1488,10 +1360,6 @@ class WisteriaBridge(activity: MainActivity) {
             .put("url", htmlUrl)
     }
 
-    /** App updates are handed to the browser: the release page is opened
-     *  in the system browser, which downloads and installs the APK through
-     *  its own trust path. The in-app downloader (unknown-sources grant,
-     *  FileProvider, 90 MB into cacheDir) is gone. */
     private fun openReleasePage(target: String) {
         val clean = target.trim()
         val url = when {
@@ -1501,29 +1369,33 @@ class WisteriaBridge(activity: MainActivity) {
         }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
-            // context is the application context, which always works with
-            // NEW_TASK even after the activity is gone.
             context.startActivity(intent)
         } catch (_: Throwable) {
             liveActivity()?.startActivity(intent)
         }
     }
 
-    /** Status + headers + body of one GET. The header map is what makes
-     *  Subscription-Userinfo / Profile-Title usable at all. */
     internal class HttpResponse(val status: Int, val headers: Map<String, String>, val body: String)
 
     private fun httpGet(url: String, maxBytes: Int, timeoutMs: Int): String =
         httpGetWithHeaders(url, maxBytes, timeoutMs).body
 
-    internal fun httpGetWithHeaders(url: String, maxBytes: Int, timeoutMs: Int): HttpResponse {
-        val conn = URL(url).openConnection() as HttpURLConnection
+    internal fun httpGetWithHeaders(
+        url: String,
+        maxBytes: Int,
+        timeoutMs: Int,
+        usePhysicalNet: Boolean = false,
+    ): HttpResponse {
+        val targetUrl = URL(url)
+        val conn = if (usePhysicalNet) {
+            WisteriaVpnService.openPhysicalConnection(context, targetUrl)
+        } else {
+            targetUrl.openConnection() as HttpURLConnection
+        }
         conn.connectTimeout = timeoutMs
         conn.readTimeout = timeoutMs
         conn.instanceFollowRedirects = true
         conn.setRequestProperty("User-Agent", "WisteriaAndroid/$VERSION")
-        // v2rayN/SFA servers only emit Subscription-Userinfo when the client
-        // identifies as one of them; the plain UA still works everywhere.
         conn.setRequestProperty("Accept", "*/*")
         conn.setRequestProperty("X-Device-ID", store.deviceId())
         conn.setRequestProperty("X-Device-Name", store.deviceName())
@@ -1536,8 +1408,6 @@ class WisteriaBridge(activity: MainActivity) {
             val headers = HashMap<String, String>()
             for ((k, v) in conn.headerFields) {
                 if (k == null || v == null || v.isEmpty()) continue
-                // Multi-valued headers arrive as lists; the subscription
-                // metadata fields are single-valued, so first entry is right.
                 headers[k] = v[0]
             }
             val input = conn.inputStream
@@ -1557,11 +1427,6 @@ class WisteriaBridge(activity: MainActivity) {
         }
     }
 
-    /** Subscription bodies are either a plain link list or a base64 blob
-     *  (the v2rayN convention); decode only when no scheme is present.
-     *  Decoding goes through SingboxLinks.b64decodeBytes(): java.util.Base64
-     *  is API 26+ and minSdk is 24, so on Android 7.0/7.1 every base64
-     *  subscription died with NoClassDefFoundError. */
     internal fun decodeSubBody(body: String): String {
         val trimmed = body.trim()
         if (trimmed.contains("://")) return trimmed

@@ -23,13 +23,7 @@ class AndroidStore(private val context: Context) {
         get() = context.getSharedPreferences("wisteria", Context.MODE_PRIVATE)
 
     companion object {
-        const val AUTO_PROFILE_ID = "__auto__" 
-        /** Every caller (bridge, VPN service, BootReceiver) builds its own
-         *  AndroidStore instance; the old @Synchronized-on-instance guards
-         *  therefore guarded nothing: load→modify→save pairs running on
-         *  different threads (a subscription refresh racing an auto-connect)
-         *  serialized on different monitors and could lose updates. All
-         *  read-modify-write access serializes on this process-wide lock. */
+        const val AUTO_PROFILE_ID = "__auto__"
         private val STORE_LOCK = Any()
 
         private val ISO = object : ThreadLocal<SimpleDateFormat>() {
@@ -48,6 +42,7 @@ class AndroidStore(private val context: Context) {
                "confirm_exit":false,"check_ext_ip":true,"auto_ping_sec":0,
                "no_update_check":false,"listen_all":false,"bypass_lan":false,
                "no_bypass_ru":false,"wisteria_direct_cidrs":"",
+               "wisteria_preset":"stealth","split_mode":"off","split_apps":[],
                "remote_dns":"","log_level":"warn","mem_limit_mb":0,"mp_core":"",
                "core_ss":"sing-box","core_vmess":"sing-box","core_vless":"sing-box",
                "core_trojan":"sing-box","xray_core":"","route_direct":"",
@@ -69,11 +64,6 @@ class AndroidStore(private val context: Context) {
                 if (!o.has("active")) o.put("active", "")
                 o
             } catch (e: Exception) {
-                // Never wipe silently: the user loses every profile and must be
-                // able to say why ("все профили пропали" was unreproducible).
-                // Set the raw JSON aside too — the desktop keeps a
-                // profiles.json.corrupt — so the next save() cannot destroy
-                // the last good copy forever (logcat is long gone by then).
                 android.util.Log.w("WisteriaStore", "stored JSON is corrupt, starting empty", e)
                 try {
                     prefs.edit().putString("store.corrupt", raw).apply()
@@ -94,8 +84,6 @@ class AndroidStore(private val context: Context) {
 
     fun listProfiles(): JSONArray = synchronized(STORE_LOCK) {
         val arr = load().optJSONArray("profiles") ?: return JSONArray()
-        // Copy element-wise: JSONArray(arr) would pick the JSONArray(Object)
-        // constructor and throw "Not a primitive array".
         val out = JSONArray()
         for (i in 0 until arr.length()) out.put(arr.getJSONObject(i))
         out
@@ -110,12 +98,6 @@ class AndroidStore(private val context: Context) {
         null
     }
 
-    /** Adds the profile, assigning id/created_at; duplicate raw+type is a no-op.
-     *  Every import path (links, manual form, subscriptions) funnels through
-     *  here, so the wisteria TLS fields are validated and canonicalized at
-     *  this single choke point — a manual-form or hand-edited-store profile
-     *  skips the parsers (same rule as the desktop's store.Add). Throws with
-     *  a user-facing message on a broken TLS combo. */
     fun addProfile(p: JSONObject): JSONObject? = synchronized(STORE_LOCK) {
         TlsTransport.normalizeTls(p)
         val store = load()
@@ -124,7 +106,7 @@ class AndroidStore(private val context: Context) {
         for (i in 0 until arr.length()) {
             val ex = arr.getJSONObject(i)
             if (raw.isNotEmpty() && ex.optString("raw") == raw && ex.optString("type") == p.optString("type")) {
-                return null // already stored
+                return null
             }
         }
         if (p.optString("id").isEmpty()) p.put("id", newId())
@@ -167,10 +149,6 @@ class AndroidStore(private val context: Context) {
         }
     }
 
-    /** Set just the latency field of one profile. A background ping that
-     *  rewrites the whole stale profile JSON used to silently revert a
-     *  concurrent edit (e.g. a preset picked while the ping was in flight):
-     *  load→patch→save under the store lock keeps the rest of the record. */
     fun updateProfileLatency(id: String, latencyMs: Long) {
         synchronized(STORE_LOCK) {
             val store = load()
@@ -249,10 +227,6 @@ class AndroidStore(private val context: Context) {
         }
     }
 
-    /** Removes the subscription and exactly its own profiles. The bridge
-     *  refuses the call while a profile of the sub is running; a merely
-     *  selected profile is removed too, and a dangling active pointer is
-     *  cleared (it used to survive and break the next auto-connect). */
     fun deleteSub(id: String) {
         synchronized(STORE_LOCK) {
             val store = load()
@@ -287,8 +261,6 @@ class AndroidStore(private val context: Context) {
             val raw = prefs.getString("settings", null) ?: return JSONObject(DEFAULT_SETTINGS.toString())
             val out = JSONObject(DEFAULT_SETTINGS.toString())
             return try {
-                // manual shallow merge: org.json's JSONObject.merge is missing on
-                // some Android compile SDKs
                 val saved = JSONObject(raw)
                 saved.keys().forEach { k -> out.put(k, saved.opt(k)) }
                 out
@@ -359,7 +331,7 @@ class AndroidStore(private val context: Context) {
         }
     }
 
-    fun deviceOs(): String = "android" 
+    fun deviceOs(): String = "android"
 
     private fun hostOf(url: String): String = try {
         java.net.URI(url).host ?: url

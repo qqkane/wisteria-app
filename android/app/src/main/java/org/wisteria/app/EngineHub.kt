@@ -40,6 +40,13 @@ object EngineHub {
     @Volatile var profileType: String = ""
     @Volatile var autoProfile: Boolean = false
 
+    @Volatile var engineState: String = "disconnected"
+        private set
+    @Volatile var retryAttempt: Int = 0
+        private set
+    @Volatile var lastError: String = ""
+        private set
+
     @Volatile var lastHealth: JSONObject? = null
         private set
 
@@ -47,6 +54,15 @@ object EngineHub {
 
     @Volatile var retryEvents: Int = 0
         private set
+
+    fun updateEngineState(state: String, attempt: Int, lastErr: String) {
+        engineState = state
+        retryAttempt = attempt
+        lastError = lastErr
+        if (state == "disconnected") {
+            lastHealth = null
+        }
+    }
 
     /** Initializes 24-hour persistence once per process. Safe to call repeatedly. */
     fun init(context: Context) {
@@ -112,7 +128,6 @@ object EngineHub {
                 }
             }
         } catch (_: Throwable) {
-            // Corrupt history file: ignore and overwrite on next save.
         }
     }
 
@@ -211,31 +226,23 @@ object EngineHub {
         scheduleSave()
     }
 
-    fun logsSince(since: Long): JSONArray {
-        val out = JSONArray()
-        synchronized(lock) {
-            pruneLocked()
-            for (l in logs) {
-                if (l.seq > since) {
-                    out.put(
-                        JSONObject()
-                            .put("seq", l.seq)
-                            .put("tag", l.tag)
-                            .put("text", l.text)
-                            .put("at", l.at)
-                    )
-                }
-            }
-        }
-        return out
-    }
+    private fun stripTimestamp(line: String): String =
+        line.replaceFirst(Regex("""^\d{2}:\d{2}:\d{2}\s+"""), "")
 
     private fun classify(line: String, nowMs: Long) {
+        val clean = stripTimestamp(line)
         val kind = when {
-            line.contains("подключено к") || line.contains("туннель готов") -> "up"
-            line.contains("handshake") -> "blocked"
-            line.startsWith("dial:") || line.contains("resolve ") -> "nonet"
-            line.contains("повтор через") -> "retry"
+            clean.contains("подключено к") || clean.contains("туннель готов") -> "up"
+            clean.contains("handshake") || clean.contains("рукопожати") -> "blocked"
+            clean.startsWith("dial:") ||
+                clean.contains("resolve ") ||
+                clean.startsWith("таймаут подключения") ||
+                clean.startsWith("соединение отклонено") ||
+                clean.startsWith("сеть недоступна") ||
+                clean.startsWith("ошибка подключения") ||
+                clean.startsWith("не удалось разрешить адрес") ||
+                clean.startsWith("нет подключения к сети") -> "nonet"
+            clean.contains("повтор через") -> "retry"
             else -> "info"
         }
         if (kind == "info") return

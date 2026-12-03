@@ -139,7 +139,15 @@
         </div>
         <div class="input-group"><label data-i18n="lbl.tlsSni">TLS SNI</label><input id="e-sni" type="text"/></div>
       </div>
-      <label class="tls-insec"><input id="e-insecure" type="checkbox"/><span data-i18n="lbl.tlsInsecure">Не проверять сертификат</span></label>
+      <label class="tls-insec" id="e-insec-wrap"><input id="e-insecure" type="checkbox"/><span data-i18n="lbl.tlsInsecure">Не проверять сертификат</span></label>
+      <div class="input-group hidden" id="e-pub-group" style="margin-top:10px;">
+        <label data-i18n="edit.clientPub">Ваш публичный ключ (добавьте на сервер для инвайта)</label>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <input id="e-client-pub" type="text" readonly style="font-family:monospace; font-size:12px;"/>
+          <button type="button" class="ghost-btn" id="btn-copy-client-pub" style="flex-shrink:0;" data-i18n="qr.copy">Копировать</button>
+        </div>
+        <button type="button" class="ghost-btn" id="btn-copy-peer-cmd" style="margin-top:6px; width:100%; font-size:12px;" data-i18n="edit.copyCmd">Скопировать команду wisteria-peer add</button>
+      </div>
       <button class="submit-btn" id="btn-edit-save" data-i18n="edit.save">Сохранить</button>
     </div>
   </div>
