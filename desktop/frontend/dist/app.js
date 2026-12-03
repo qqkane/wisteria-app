@@ -639,17 +639,17 @@ function profileCard(p) {
       ? `<div class="sli-lat ${p.latency_ms > 0 ? "good" : ""}">${p.latency_ms < 0 ? "ping n/a" : "ping " + p.latency_ms + " ms"}</div>`
       : "";
   return `
-    <div class="server-list-item ${active ? "active-server" : ""}" data-id="${p.id}">
+    <div class="server-list-item ${active ? "active-server" : ""}" data-id="${esc(p.id)}">
       <div class="sli-icon">${typeIcon(p.type)}</div>
       <div class="sli-data">
         <div class="sli-name">${esc(p.name)}${protoBadge(p)}${tlsBadge(p)}</div>
         <div class="sli-addr">${esc(p.host)}:${p.port}</div>
         ${lat}
       </div>
-      ${p.raw ? `<button class="sli-act shareb" title="${esc(t("profiles.share"))}" data-id="${p.id}">${I.share}</button>` : ""}
-      ${p.type === "wisteria" ? `<button class="sli-act editb" title="${esc(t("profiles.edit"))}" data-id="${p.id}">${I.edit}</button>` : ""}
-      <button class="sli-act pingb" title="ping" data-id="${p.id}" style="${udp ? "display:none" : ""}">${I.ping}</button>
-      <button class="sli-act del" title="delete" data-id="${p.id}">${I.trash}</button>
+      ${p.raw ? `<button class="sli-act shareb" title="${esc(t("profiles.share"))}" data-id="${esc(p.id)}">${I.share}</button>` : ""}
+      ${p.type === "wisteria" ? `<button class="sli-act editb" title="${esc(t("profiles.edit"))}" data-id="${esc(p.id)}">${I.edit}</button>` : ""}
+      <button class="sli-act pingb" title="ping" data-id="${esc(p.id)}" style="${udp ? "display:none" : ""}">${I.ping}</button>
+      <button class="sli-act del" title="delete" data-id="${esc(p.id)}">${I.trash}</button>
       <span class="sli-check" style="${active ? "" : "display:none"}">${I.check}</span>
     </div>`;
 }
@@ -701,8 +701,8 @@ function renderProfilesList() {
       ? `<div class="sub-meta sub-err">${esc(s.error)}</div>`
       : `<div class="sub-meta">${esc(t("subs.updated"))}: ${esc(fmtSubTime(s.updated_at))}</div>`;
     const actions = `
-      <button class="sli-act sub-refresh ${S.subBusy[s.id] ? "spin" : ""}" title="${esc(t("subs.refresh"))}" data-id="${s.id}">${I.refresh}</button>
-      <button class="sli-act del" title="delete" data-id="${s.id}">${I.trash}</button>`;
+      <button class="sli-act sub-refresh ${S.subBusy[s.id] ? "spin" : ""}" title="${esc(t("subs.refresh"))}" data-id="${esc(s.id)}">${I.refresh}</button>
+      <button class="sli-act del" title="delete" data-id="${esc(s.id)}">${I.trash}</button>`;
     return renderGroup("sub:" + s.id, s.name, meta,
       visible(S.profiles.filter((p) => p.sub_id === s.id)), "subs.emptyGroup", actions);
   }).join("");
@@ -1043,7 +1043,10 @@ function renderSettings() {
       </div>
     </div>`;
   }
-  return `<div class="settings-head-row"><div class="settings-title">${esc(t("settings.title"))}</div><button class="ghost-btn" id="btn-open-guide">${I.book} <span style="margin-left:6px;">${esc(t("guide.btn"))}</span></button></div>${bar}${body}
+  // The Guide & FAQ entry lives once, in the General tab's action row
+  // (btn-open-guide-2). The old top-right duplicate is gone: it competed
+  // with the title and made the header taller than every other page.
+  return `<div class="settings-head-row"><div class="settings-title">${esc(t("settings.title"))}</div></div>${bar}${body}
     <div style="margin:6px 0 30px;">
       <button class="submit-btn save-btn" id="btn-save-settings">${esc(t("set.save"))}</button>
     </div>`;
@@ -1482,7 +1485,6 @@ function wireContent() {
       if (info) relabelCoreButtons(info);
     }).catch(() => { /* detection is cosmetic here */ });
   }
-  on("btn-open-guide", "click", () => openGuideModal());
   on("btn-open-guide-2", "click", () => openGuideModal());
   on("btn-copy-hwid", "click", async () => {
     const id = S.devInfo && S.devInfo.id;
@@ -1568,7 +1570,7 @@ async function fillSettingsForm(s) {
   if (sel) {
     sel.innerHTML = `<option value="">—</option>` +
       (S.profiles.length ? `<option value="__auto__">${esc(t("auto.name"))} (AUTO)</option>` : "") +
-      S.profiles.map((p) => `<option value="${p.id}">${esc(p.name)} (${esc(p.type)})</option>`).join("");
+      S.profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.type)})</option>`).join("");
     sel.value = s.auto_connect || "";
   }
   if (!S.devInfo && api().GetDeviceInfo) {

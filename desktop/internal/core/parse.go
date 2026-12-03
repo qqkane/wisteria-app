@@ -483,6 +483,10 @@ func ParseWisteriaTOML(text string) (Profile, error) {
 			ServerStaticPublic string `toml:"server_static_public"`
 		} `toml:"crypto"`
 		Obfuscation struct {
+			// Lvl is the preset label the core's own renderer writes
+			// (wisteria_conf.go): without it a round-trip import silently
+			// downgraded a stealth profile to the global default.
+			Lvl         string  `toml:"lvl"`
 			MuLog       float64 `toml:"mu_log"`
 			Sigma       float64 `toml:"sigma"`
 			MinPad      int     `toml:"min_pad"`
@@ -551,6 +555,13 @@ func ParseWisteriaTOML(text string) (Profile, error) {
 		p.Fields["pub"] = pub
 	}
 	o := doc.Obfuscation
+	if strings.TrimSpace(o.Lvl) != "" {
+		norm, ok := normalizeBundlePreset(o.Lvl)
+		if !ok {
+			return Profile{}, fmt.Errorf("toml: lvl = %q — нужен fast|balance|stealth", o.Lvl)
+		}
+		p.Fields["preset"] = norm
+	}
 	if o.MuLog != 0 {
 		p.Fields["obf_mu"] = trimFloat(o.MuLog)
 	}

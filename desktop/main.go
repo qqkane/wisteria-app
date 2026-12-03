@@ -26,6 +26,17 @@ var assets embed.FS
 var appIconPNG []byte
 
 func main() {
+	// --version must answer BEFORE any GUI init: the AppImage/App wrapper
+	// used to hang on a headless call because wails.Run started the window.
+	// One flag, one line, one exit code — the shell scripts and the TUI can
+	// then tell which desktop build is actually installed.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--version", "-v", "version":
+			fmt.Printf("Wisteria Desktop %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
+			return
+		}
+	}
 	core.SetAppIcon(appIconPNG)
 	if runtime.GOOS == "linux" {
 		// WebKit2GTK's DMABUF renderer is pathologically slow on NVIDIA
@@ -44,6 +55,12 @@ func main() {
 		MinWidth:         820,
 		MinHeight:        560,
 		BackgroundColour: &options.RGBA{R: 20, G: 16, B: 31, A: 255},
+		// One GUI per user: two instances rewrite the same profiles.json on
+		// every ping tick (last writer wins) and fight over the SOCKS port.
+		// The second launch is routed to the running window instead.
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "wisteria-desktop",
+		},
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},

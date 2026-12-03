@@ -15,13 +15,14 @@ import (
 	stdruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/qqkane/wisteria-app/desktop/internal/core"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "2.1.2"
+const appVersion = "2.1.3"
 
 type App struct {
 	ctx      context.Context
@@ -32,6 +33,10 @@ type App struct {
 	dirs     core.Dirs
 	pingStop chan struct{}
 	pingMu   sync.Mutex
+	// quitting bypasses the close confirmation for an update restart: the
+	// new process is already starting and a dialog here would either block
+	// the relaunch or (the old bug) cancel the quit entirely.
+	quitting atomic.Bool
 }
 
 func NewApp() *App { return &App{} }
@@ -83,6 +88,16 @@ func (a *App) startup(ctx context.Context) {
 	hydrateRingFromFile(a.ring, filepath.Join(d.Data, "app.log"))
 	fl := newFileLogger(d.Data)
 	a.fl = fl
+	// Self-heal the XDG autostart entry. It pins an absolute executable
+	// path, so renaming or re-downloading the AppImage (the v2 asset is
+	// ...linux-x86_64.AppImage, the old one ...appimage) silently leaves
+	// login-start pointing at a file that no longer exists. As long as the
+	// user has autostart enabled, refresh the entry with the current path.
+	if stdruntime.GOOS != "windows" && core.AutostartEnabled() {
+		if err := core.SetAutostart(true); err != nil {
+			a.logf("автозапуск: не удалось обновить запись: %v", err)
+		}
+	}
 	// A core downloaded while the old binary was still in use (Windows)
 	// lands next to it as <.new>; finish the swap before anything starts.
 	if applied := core.ApplyPendingCores(); len(applied) > 0 {
@@ -253,6 +268,9 @@ func (a *App) startAutoPing() {
 
 // beforeClose asks for confirmation when a tunnel is still up (if enabled).
 func (a *App) beforeClose(ctx context.Context) bool {
+	if a.quitting.Load() {
+		return false // update restart: never stand in the way
+	}
 	if a.svc == nil {
 		return false
 	}
@@ -273,7 +291,13 @@ func (a *App) beforeClose(ctx context.Context) bool {
 		if err != nil {
 			return true
 		}
-		return res != quit
+		// Wails does NOT honour custom button labels on the GTK and Win32
+		// backends: it uses GTK_BUTTONS_YES_NO / MB_YESNO and returns
+		// "Yes"/"No". Comparing against "Выйти"/"Quit" made the app
+		// unquittable with the confirmation enabled (Yes was read as
+		// "not quit"). Accept both shapes.
+		yes := res == quit || strings.EqualFold(res, "yes")
+		return !yes
 	}
 	return false
 }
@@ -835,6 +859,9 @@ func (a *App) ImportFromClipboard() (ClipImport, error) {
 // connection, not the click: if the new session fails to start, the check
 // in the profiles list stays on the profile that is actually running.
 func (a *App) Connect(id string) error {
+	// A deliberate connect cancels the watchdog's "user stopped the VPN"
+	// marker, or the next launch/keypress would be undone by it.
+	a.setStopFlag(false)
 	prev := ""
 	if ap, ok := a.store.Active(); ok {
 		prev = ap.ID
@@ -861,7 +888,29 @@ func (a *App) Connect(id string) error {
 	return a.store.SetActive(id)
 }
 
-func (a *App) Disconnect() { a.svc.Stop() }
+func (a *App) Disconnect() {
+	a.svc.Stop()
+	// The user's watchdog (wisteria-watchdog.timer -> wisteria --ensure)
+	// revives the active profile every minute. Without this marker a
+	// Disconnect from the GUI lasted under a minute and the tunnel came
+	// back outside the app's state machine. Connect clears it again.
+	a.setStopFlag(true)
+}
+
+// setStopFlag writes/removes <data>/.vpn-disabled, the same user-intent
+// marker the terminal panel and the watchdog read.
+func (a *App) setStopFlag(stopped bool) {
+	if a.dirs.Data == "" {
+		return
+	}
+	path := filepath.Join(a.dirs.Data, ".vpn-disabled")
+	if stopped {
+		note := "остановлено из WisteriaDesktop " + time.Now().Format(time.RFC3339) + "\n"
+		_ = os.WriteFile(path, []byte(note), 0o600)
+		return
+	}
+	_ = os.Remove(path)
+}
 
 // ToggleSystemProxy flips the Windows proxy while connected (the bridge
 // must be up; the address is the current session's).
@@ -1076,7 +1125,16 @@ func (a *App) RestartApp() error {
 	}
 	cmd := exec.Command(target)
 	cmd.Dir = filepath.Dir(target)
+	// Stop the old session BEFORE the new process boots: it used to start
+	// while this instance still held the SOCKS port and the core, so the
+	// fresh instance could fail to connect (port busy) and sit there
+	// disconnected. quitting also bypasses the close confirmation.
+	a.quitting.Store(true)
+	if a.svc != nil {
+		a.svc.Stop()
+	}
 	if err := cmd.Start(); err != nil {
+		a.quitting.Store(false) // no relaunch happened: restore the dialog
 		return err
 	}
 	a.logf("перезапуск после обновления...")

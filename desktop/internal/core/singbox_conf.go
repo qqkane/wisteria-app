@@ -110,10 +110,13 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		cfg["dns"] = map[string]any{"servers": servers}
 	} else if o.RemoteDNS != "" {
 		// Resolve the outbound SERVER's own domain through the chosen DNS.
+		// NO route.default_domain_resolver here: that key only exists from
+		// sing-box 1.12, and 1.11 FATALs on the unknown field (reproduced
+		// with 1.11.0: "unknown field default_domain_resolver"). Legacy
+		// dns.servers[].address is still consulted for outbound names.
 		cfg["dns"] = map[string]any{
 			"servers": []any{map[string]any{"tag": "remote", "address": o.RemoteDNS}},
 		}
-		route["default_domain_resolver"] = "remote"
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

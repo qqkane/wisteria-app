@@ -136,12 +136,40 @@ func TestLinuxShortcutsAndAutostart(t *testing.T) {
 	if !AutostartEnabled() {
 		t.Fatal("AutostartEnabled() should be true")
 	}
+	// The entry must carry the fields the login session actually needs:
+	// a valid Exec, TryExec for missing-target detection, a registered
+	// category and the WM class Wails really uses (the executable name).
+	entryPath, err := autostartFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Exec=", "TryExec=", "StartupWMClass=WisteriaDesktop", "Categories=Network;", "X-GNOME-Autostart-enabled=true"} {
+		if !strings.Contains(string(entry), want) {
+			t.Fatalf("autostart entry missing %q:\n%s", want, entry)
+		}
+	}
+	if strings.Contains(string(entry), "VPN;") {
+		t.Fatalf("Categories must not contain the unregistered VPN value:\n%s", entry)
+	}
 	if err := SetAutostart(false); err != nil {
 		t.Fatalf("SetAutostart(false): %v", err)
 	}
 	if AutostartEnabled() {
 		t.Fatal("AutostartEnabled() should be false after disable")
 	}
+	// A user-disabled entry still exists on disk; Hidden=true must count as
+	// disabled, or the app would re-enable login start behind the user's back.
+	if err := os.WriteFile(entryPath, []byte("[Desktop Entry]\nType=Application\nHidden=true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if AutostartEnabled() {
+		t.Fatal("Hidden=true entry must count as disabled")
+	}
+	_ = os.Remove(entryPath)
 
 	deskPath, err := InstallLinuxShortcuts(true)
 	if err != nil {

@@ -37,6 +37,8 @@ func resolveDesktopExec() (string, error) {
 }
 
 func formatExecPath(exe string) string {
+	// '%' is a desktop-entry field code even inside quotes: double it.
+	exe = strings.ReplaceAll(exe, "%", "%%")
 	if strings.ContainsAny(exe, " \t\"'\\$`") {
 		escaped := strings.ReplaceAll(exe, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
@@ -80,10 +82,17 @@ func buildDesktopEntry(exe string, autostart bool) string {
 	b.WriteString("GenericName=VPN Client\n")
 	b.WriteString("Comment=Anti-DPI VPN and proxy client\n")
 	fmt.Fprintf(&b, "Exec=%s\n", formatExecPath(exe))
+	// TryExec lets the DE detect a moved/deleted binary instead of silently
+	// failing at login (the exact failure this machine hit: the entry
+	// pointed at the old lowercase .appimage name).
+	fmt.Fprintf(&b, "TryExec=%s\n", exe)
 	b.WriteString("Icon=wisteria-desktop\n")
 	b.WriteString("Terminal=false\n")
-	b.WriteString("Categories=Network;VPN;\n")
-	b.WriteString("StartupWMClass=Wisteria Desktop\n")
+	// "VPN" is not a registered main category; desktop-file-validate
+	// rejects the whole entry over it (some menus then skip the file).
+	b.WriteString("Categories=Network;\n")
+	// Wails sets the GTK program name to the executable basename.
+	b.WriteString("StartupWMClass=WisteriaDesktop\n")
 	if autostart {
 		b.WriteString("X-GNOME-Autostart-enabled=true\n")
 		b.WriteString("X-KDE-autostart-after=panel\n")
@@ -126,8 +135,20 @@ func AutostartEnabled() bool {
 	if err != nil {
 		return false
 	}
-	st, err := os.Stat(path)
-	return err == nil && !st.IsDir()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	// A file the user disabled with Hidden=true / X-GNOME-Autostart-
+	// enabled=false still exists; treating it as "enabled" would make the
+	// app rewrite it on every launch and fight the user.
+	for _, ln := range strings.Split(string(data), "\n") {
+		t := strings.ToLower(strings.TrimSpace(ln))
+		if t == "hidden=true" || t == "x-gnome-autostart-enabled=false" {
+			return false
+		}
+	}
+	return true
 }
 
 func userDesktopDir() string {

@@ -230,6 +230,39 @@ func TestWisteriaTOMLTLSRoundTrip(t *testing.T) {
 	}
 }
 
+// The presets are part of the wire profile: a TOML round-trip must keep the
+// lvl label the core's renderer writes, or an imported stealth profile
+// silently falls back to the global default.
+func TestWisteriaTOMLPresetRoundTrip(t *testing.T) {
+	p := Profile{ID: "t7", Type: TWisteria, Host: "s.example", Port: 443,
+		ClientPriv: "PRIVKEYBASE64==",
+		Fields:     map[string]string{"pub": "PUBKEYBASE64==", "preset": "stealth"}}
+	out, err := WisteriaTOML(p, "127.0.0.1:2080", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseWisteriaTOML(out)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if got.Fields["preset"] != "stealth" {
+		t.Fatalf("preset lost on round-trip: %q\n%s", got.Fields["preset"], out)
+	}
+	// An explicit knobs-only config (no lvl) must not invent a preset.
+	p.Fields = map[string]string{"pub": "PUBKEYBASE64==", "obf_mu": "0.5"}
+	out2, err := WisteriaTOML(p, "127.0.0.1:2080", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := ParseWisteriaTOML(out2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Fields["preset"] != "" {
+		t.Fatalf("no lvl in the config, got preset %q", got2.Fields["preset"])
+	}
+}
+
 // The renderer re-checks the TLS fields like it re-checks the obf numbers:
 // a broken combo or a bad SNI from the manual form / hand-edited store is a
 // render error, not a silently degraded config.
@@ -300,8 +333,10 @@ func TestSingBoxOptions(t *testing.T) {
 	if r0["ip_is_private"] != true || r0["outbound"] != "direct" {
 		t.Fatalf("bypass LAN rule: %v", rules)
 	}
-	if route["default_domain_resolver"] != "remote" {
-		t.Fatalf("dns resolver: %v", route)
+	// Legacy (<1.12) format must NOT carry default_domain_resolver: 1.11
+	// rejects the unknown field and the whole core fails to start.
+	if _, ok := route["default_domain_resolver"]; ok {
+		t.Fatalf("legacy sing-box config must not set 1.12-only default_domain_resolver: %v", route)
 	}
 	dns := doc["dns"].(map[string]any)
 	if dns["servers"].([]any)[0].(map[string]any)["address"] != "tcp://8.8.8.8" {

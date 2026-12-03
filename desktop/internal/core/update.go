@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -101,10 +102,12 @@ type UpdateInfo struct {
 // ghTokenOverride carries the token from the app settings (set by the UI
 // layer at startup and on every settings save). Env vars take precedence:
 // they are the CI/advanced route and never appear in a config file.
-var ghTokenOverride string
+// atomic.Value: SetGitHubToken writes it from startup/save handlers while
+// the update goroutine reads it (a plain string was a data race).
+var ghTokenOverride atomic.Value // string
 
 // SetGitHubToken stores the settings-provided token for release access.
-func SetGitHubToken(tok string) { ghTokenOverride = strings.TrimSpace(tok) }
+func SetGitHubToken(tok string) { ghTokenOverride.Store(strings.TrimSpace(tok)) }
 
 // ghToken returns the GitHub access token for release access, "" when none
 // is configured. The app repository is private and the anonymous API answers
@@ -117,7 +120,10 @@ func ghToken() string {
 			return v
 		}
 	}
-	return ghTokenOverride
+	if v, ok := ghTokenOverride.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // ghLatest returns the tag and assets of a repo's latest stable release.

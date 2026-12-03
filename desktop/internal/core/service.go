@@ -575,6 +575,16 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 	if err := checkPortFree(socksBindAddr); err != nil {
 		return err
 	}
+	// The HTTP bridge binds its own port; a clash there used to surface only
+	// as a silently dead bridge while the system proxy pointed at it.
+	s.mu.Lock()
+	bridgeOn := s.settings.BridgeEnabled
+	s.mu.Unlock()
+	if bridgeOn {
+		if err := checkPortFree(httpAddr); err != nil {
+			return fmt.Errorf("HTTP-мост: %w", err)
+		}
+	}
 	s.mu.Lock()
 	if s.settings.ListenAll {
 		s.logf("внимание: прокси слушают на 0.0.0.0 — доступны любой машине в локальной сети без пароля")

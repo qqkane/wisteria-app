@@ -1,0 +1,2666 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""wisteria — terminal control panel for wisteria-app (Linux).
+
+One command replaces the desktop GUI for everyday VPN use:
+
+    wisteria
+
+  * lists every profile of the app's store (wisteria, vless, hysteria2,
+    vmess, ss, trojan, tuic) and connects them without WisteriaDesktop;
+  * adds profiles by share link (wisteria://, vless://, hy2://, vmess://,
+    ss://, trojan://, tuic://) or by subscription URL (http/https);
+  * disconnects and keeps the watchdog from raising the VPN again;
+  * shows the active profile, exit IP, RTT and the core PID.
+
+The store and the runtime configs are the app's own files, so profiles added
+here appear in WisteriaDesktop and vice versa:
+
+    ~/.config/wisteria-desktop/profiles.json
+    ~/.config/wisteria-desktop/runtime/profile-<id>.{toml,json}
+
+Close WisteriaDesktop while the TUI owns the core — the app supervises its
+session and would restart its own profile.
+
+CLI:
+    wisteria                     open the panel
+    wisteria --list              list profiles
+    wisteria --status            print the current state
+    wisteria --connect NAME|ID|N connect a profile
+    wisteria --disconnect        stop the core (sets .vpn-disabled)
+    wisteria --add LINK          add a share link or subscription URL
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import curses
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, Queue
+
+HOME = Path.home()
+
+# Bumped with the app release (android versionName / desktop appVersion):
+# `wisteria --version` must answer unambiguously which panel this is.
+TUI_VERSION = "2.1.3"
+CFG = HOME / ".config" / "wisteria-desktop"
+PROFILES = CFG / "profiles.json"
+SETTINGS = CFG / "settings.json"
+RUNTIME = CFG / "runtime"
+STATUS = RUNTIME / "wisteria-status.json"
+DISABLED = CFG / ".vpn-disabled"
+BIN_DIR = CFG / "bin"
+
+CORE_WISTERIA = "wisteria-client"
+CORE_SINGBOX = "sing-box"
+CORE_BINARIES = (CORE_WISTERIA, CORE_SINGBOX, "xray")
+
+PROXY_ENV = (
+    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+    "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+)
+
+KNOWN_PRESETS = {"fast", "balance", "stealth"}
+UINT_RE = re.compile(r"^[0-9]+$")
+FLOAT_RE = re.compile(r"^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$")
+PROFILE_RE = re.compile(r"profile-([0-9a-fA-F]+)\.(toml|json)$")
+
+CP_ACCENT, CP_MUTED, CP_WARN, CP_ERR, CP_TEXT, CP_HEAD = 1, 2, 3, 4, 5, 6
+
+TUI_SETTINGS = CFG / "tui.json"
+
+STRINGS = {
+    "ru": {
+        "too_small": "Терминал слишком мал (нужно ≥ 64x14)",
+        "app_warn": "⚠ WisteriaDesktop запущен — закрою при подключении",
+        "vpn_off": "VPN выключен",
+        "col_num": "№",
+        "col_name": "ИМЯ",
+        "col_type": "ТИП",
+        "col_addr": "АДРЕС",
+        "col_ping": "ПИНГ",
+        "empty": "пусто — добавь конфиг по ссылке: a",
+        "btn_connect": "Подключить",
+        "btn_disconnect": "Отключить",
+        "btn_add": "+ Конфиг",
+        "btn_refresh": "Обновить",
+        "btn_quit": "Выход",
+        "btn_on": "Вкл",
+        "btn_off": "Выкл",
+        "help_full": " ↑↓ выбор · ⏎ подключить · a добавить · x удалить · d выкл · r обновить · q выход",
+        "help_mid": " ↑↓ выбор · ⏎ вкл · a добавить · x удалить · d выкл · q выход",
+        "help_short": " ↑↓ · ⏎ вкл · a добавить · d выкл · q выход",
+        "modal_add_title": "НОВЫЙ КОНФИГ — ВСТАВЬ ССЫЛКУ",
+        "modal_add_hint": "wisteria:// · vless:// · hy2:// · vmess:// · ss:// · trojan:// · tuic:// · http(s) подписка",
+        "modal_add_label": "Вставь одну ссылку или URL подписки:",
+        "modal_add_keys": "Enter — добавить · Esc — отмена · Ctrl+U — очистить",
+        "modal_confirm_title": "ПОДТВЕРЖДЕНИЕ",
+        "modal_confirm_keys": "y — да · n / Esc — нет",
+        "ask_disconnect_app": "Закрыть WisteriaDesktop и выключить VPN? Доступ к ИИ и моделям пропадёт.",
+        "ask_disconnect": "Выключить VPN? Доступ к ИИ и моделям пропадёт.",
+        "ask_connect": "Закрыть WisteriaDesktop и подключить {name} ({type})?",
+        "ask_delete_app": "Удалить профиль {name} ({type})? WisteriaDesktop будет закрыт, иначе он может вернуть профиль.",
+        "ask_delete": "Удалить профиль {name} ({type})?",
+        "ask_add_app": "WisteriaDesktop запущен и может затереть новый профиль. Закрыть его и добавить?",
+        "busy_connect": "подключаю {name}",
+        "busy_disconnect": "выключаю VPN",
+        "busy_add": "добавляю конфиг",
+        "msg_connected": "подключено: {name}",
+        "msg_disconnected": "VPN выключен (доступ к ИИ пропадёт)",
+        "msg_deleted": "удалён: {name}",
+        "msg_refreshed": "обновлено",
+        "msg_no_profile": "нет профиля",
+        "msg_vpn_off": "VPN уже выключен",
+        "msg_busy": "дождись завершения операции",
+        "msg_delete_running": "сначала выключи VPN",
+        "msg_lang": "язык: русский",
+    },
+    "en": {
+        "too_small": "Terminal is too small (need ≥ 64x14)",
+        "app_warn": "⚠ WisteriaDesktop running — will close on connect",
+        "vpn_off": "VPN off",
+        "col_num": "#",
+        "col_name": "NAME",
+        "col_type": "TYPE",
+        "col_addr": "ADDRESS",
+        "col_ping": "PING",
+        "empty": "empty — add a profile by link: a",
+        "btn_connect": "Connect",
+        "btn_disconnect": "Disconnect",
+        "btn_add": "+ Profile",
+        "btn_refresh": "Refresh",
+        "btn_quit": "Quit",
+        "btn_on": "On",
+        "btn_off": "Off",
+        "help_full": " ↑↓ select · ⏎ connect · a add · x delete · d off · r refresh · q quit",
+        "help_mid": " ↑↓ select · ⏎ connect · a add · x delete · d off · q quit",
+        "help_short": " ↑↓ · ⏎ connect · a add · d off · q quit",
+        "modal_add_title": "NEW PROFILE — PASTE A LINK",
+        "modal_add_hint": "wisteria:// · vless:// · hy2:// · vmess:// · ss:// · trojan:// · tuic:// · http(s) subscription",
+        "modal_add_label": "Paste one link or subscription URL:",
+        "modal_add_keys": "Enter — add · Esc — cancel · Ctrl+U — clear",
+        "modal_confirm_title": "CONFIRM",
+        "modal_confirm_keys": "y — yes · n / Esc — no",
+        "ask_disconnect_app": "Close WisteriaDesktop and turn VPN off? AI and model access will be lost.",
+        "ask_disconnect": "Turn VPN off? AI and model access will be lost.",
+        "ask_connect": "Close WisteriaDesktop and connect {name} ({type})?",
+        "ask_delete_app": "Delete profile {name} ({type})? WisteriaDesktop will be closed, otherwise it may restore the profile.",
+        "ask_delete": "Delete profile {name} ({type})?",
+        "ask_add_app": "WisteriaDesktop is running and may overwrite the new profile. Close it and add?",
+        "busy_connect": "connecting {name}",
+        "busy_disconnect": "disconnecting VPN",
+        "busy_add": "adding profile",
+        "msg_connected": "connected: {name}",
+        "msg_disconnected": "VPN off (AI access will drop)",
+        "msg_deleted": "deleted: {name}",
+        "msg_refreshed": "refreshed",
+        "msg_no_profile": "no profile",
+        "msg_vpn_off": "VPN is already off",
+        "msg_busy": "wait for the current operation",
+        "msg_delete_running": "turn VPN off first",
+        "msg_lang": "language: English",
+    },
+}
+
+
+def load_lang() -> str:
+    try:
+        data = json.loads(TUI_SETTINGS.read_text(encoding="utf-8"))
+        lang = str(data.get("lang") or "ru").lower()
+        return lang if lang in STRINGS else "ru"
+    except Exception:
+        return "ru"
+
+
+def save_lang(lang: str) -> None:
+    try:
+        CFG.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(CFG), prefix=".tui-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"lang": lang}, fh)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, TUI_SETTINGS)
+    except Exception:
+        pass
+
+
+def tr2(lang: str, ru: str, en: str) -> str:
+    return en if lang == "en" else ru
+
+
+# --------------------------------------------------------------------- store
+
+def load_store() -> dict:
+    try:
+        data = json.loads(PROFILES.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RuntimeError(f"нет {PROFILES} — запусти WisteriaDesktop хотя бы раз")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"битый {PROFILES}: {exc}")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{PROFILES}: ожидался объект")
+    data.setdefault("profiles", [])
+    return data
+
+
+def save_store(store: dict) -> None:
+    CFG.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    try:
+        mode = stat.S_IMODE(PROFILES.stat().st_mode)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(dir=str(CFG), prefix=".profiles-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, PROFILES)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def new_id() -> str:
+    return os.urandom(8).hex()
+
+
+def now_iso() -> str:
+    from datetime import datetime
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def profile_endpoint(p: dict) -> str:
+    host = str(p.get("host") or "")
+    port = int(p.get("port") or 0)
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{host}:{port}" if port else host
+
+
+def profile_type(p: dict) -> str:
+    return str(p.get("type") or "?")
+
+
+def profile_name(p: dict) -> str:
+    return str(p.get("name") or profile_endpoint(p) or "?")
+
+
+def profile_latency(p: dict):
+    v = p.get("latency_ms")
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
+def latency_text(p: dict) -> str:
+    ms = profile_latency(p)
+    return f"{ms} ms" if ms is not None else "—"
+
+
+def cut_text(text: str, width: int) -> str:
+    text = str(text)
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return text[:width - 1] + "…"
+
+
+def table_widths(screen_width: int, count: int) -> tuple[int, int, int]:
+    """(avail, name_w, endpoint_w) — compact fixed table geometry."""
+    avail = max(20, min(screen_width - 2, 92))
+    num_w = max(2, len(str(max(1, count))))
+    fixed = 24 + num_w  # sel, #, status, gaps, type, ping
+    ep_w = min(30, max(24, avail - fixed - 16))
+    name_w = max(10, min(36, avail - fixed - ep_w))
+    avail = fixed + name_w + ep_w
+    return avail, name_w, ep_w
+
+
+def table_row(selected: bool, idx: int, status: str, name: str, typ: str,
+              endpoint: str, ping: str, num_w: int, name_w: int,
+              ep_w: int, avail: int) -> str:
+    line = (
+        f"{'›' if selected else ' '} {idx:>{num_w}} {status} "
+        f"{cut_text(name, name_w):<{name_w}} "
+        f"{cut_text(typ, 9):<9} "
+        f"{cut_text(endpoint, ep_w):<{ep_w}} "
+        f"{ping:>7}"
+    )
+    return line[:avail].ljust(avail)
+
+
+def find_profile(store: dict, pid: str) -> dict | None:
+    return next((x for x in store.get("profiles") or [] if x.get("id") == pid), None)
+
+
+def local_port(settings: dict) -> int:
+    try:
+        return int(settings.get("local_port") or 10808)
+    except (TypeError, ValueError):
+        return 10808
+
+
+def listen_host(settings: dict) -> str:
+    return "0.0.0.0" if settings.get("listen_all") else "127.0.0.1"
+
+
+# ------------------------------------------------------------------- parsers
+
+def b64_flexible(s: str) -> str:
+    s = (s or "").strip().rstrip("=")
+    for enc in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            data = enc(s + "=" * (-len(s) % 4))
+            return data.decode("utf-8", "strict")
+        except Exception:
+            continue
+    return ""
+
+
+def decode_key32(s: str) -> bytes:
+    s = (s or "").strip().rstrip("=")
+    if not s:
+        raise ValueError("пустой ключ")
+    last: Exception | None = None
+    for enc in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            data = enc(s + "=" * (-len(s) % 4))
+        except Exception as exc:
+            last = exc
+            continue
+        if len(data) != 32:
+            raise ValueError(f"ожидалось 32 байта, получено {len(data)}")
+        return data
+    raise ValueError(f"не base64 ({last})")
+
+
+def is_ipv6(host: str) -> bool:
+    try:
+        socket.inet_pton(socket.AF_INET6, host)
+        return True
+    except OSError:
+        return False
+
+
+def is_ip(host: str) -> bool:
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(fam, host)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def split_host_port(s: str) -> tuple[str, int]:
+    s = (s or "").strip()
+    if not s:
+        raise ValueError("пустой host:port")
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 0:
+            host = s[1:end]
+            tail = s[end + 1:]
+            if tail.startswith(":"):
+                port_s = tail[1:]
+                if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+                    raise ValueError(f"некорректный порт {port_s!r}")
+                return host, int(port_s)
+            if tail == "":
+                return host, 0
+    if s.count(":") == 1:
+        host, port_s = s.rsplit(":", 1)
+        if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+            raise ValueError(f"некорректный порт {port_s!r}")
+        return host, int(port_s)
+    if s.count(":") > 1:
+        # bare IPv6 without a port
+        if is_ipv6(s):
+            return s, 0
+        raise ValueError(f"не удалось разобрать host:port из {s!r}")
+    return s, 0
+
+
+def unescape(s: str) -> str:
+    if "%" not in s:
+        return s
+    try:
+        return urllib.parse.unquote(s, errors="strict")
+    except Exception:
+        return s
+
+
+def parse_query(qs: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for kv in qs.split("&"):
+        if not kv:
+            continue
+        k, _, v = kv.partition("=")
+        k = unescape(k)
+        if k:
+            out[k] = unescape(v)
+    return out
+
+
+def normalize_bool(v: str) -> str:
+    return "1" if (v or "").lower() in ("1", "true", "yes") else ""
+
+
+VS = "wisteria"
+
+
+def looks_like_bundle(raw: str) -> bool:
+    s = raw.strip()
+    i = s.find("://")
+    if i < 0:
+        return False
+    if s[:i].lower() not in ("wisteria", "wysteria"):
+        return False
+    body = s[i + 3:]
+    return bool(body) and not any(ch in body for ch in "@?#")
+
+
+def parse_wisteria_bundle(raw: str) -> list[dict]:
+    s = raw.strip()
+    i = s.find("://")
+    if i < 0:
+        raise ValueError("не ссылка (нет схемы)")
+    scheme, body = s[:i], s[i + 3:].strip()
+    if scheme.lower() not in ("wisteria", "wysteria"):
+        raise ValueError("не wisteria-ссылка")
+    payload = b64_flexible(body)
+    if not payload:
+        raise ValueError("тело ссылки не base64")
+    try:
+        doc = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON набора: {exc}")
+    if not isinstance(doc, dict):
+        raise ValueError("тело ссылки не JSON-объект")
+    v = doc.get("v")
+    if not v:
+        raise ValueError("в наборе нет версии (v)")
+    if v != 1:
+        raise ValueError(f"версия набора {v} не поддерживается")
+    servers = doc.get("servers") or []
+    if not servers:
+        raise ValueError("в наборе нет ни одного сервера")
+    name = str(doc.get("name") or "")[:64]
+    client_priv = ""
+    key = str(doc.get("key") or "").strip()
+    if key:
+        try:
+            client_priv = base64.b64encode(decode_key32(key)).decode()
+        except ValueError as exc:
+            raise ValueError(f"клиентский ключ: {exc}")
+    out: list[dict] = []
+    for idx, srv in enumerate(servers):
+        if not isinstance(srv, dict):
+            raise ValueError(f"сервер {idx + 1}: ожидался объект")
+        try:
+            host, port = split_host_port(str(srv.get("ep") or ""))
+        except ValueError as exc:
+            raise ValueError(f"сервер {idx + 1} ({srv.get('ep')}): {exc}")
+        if not port:
+            raise ValueError(f"сервер {idx + 1}: нужен порт в {srv.get('ep')!r}")
+        pub = ""
+        if str(srv.get("pub") or "").strip():
+            try:
+                pub = base64.b64encode(decode_key32(str(srv.get("pub")))).decode()
+            except ValueError as exc:
+                raise ValueError(f"сервер {idx + 1}: публичный ключ: {exc}")
+        tr = str(srv.get("transport") or "").strip()
+        if tr not in ("", "tcp", "tls"):
+            raise ValueError(f"сервер {idx + 1} ({srv.get('ep')}): transport {tr!r} (нужен tcp или tls)")
+        sni = str(srv.get("tls_sni") or "").strip()
+        try:
+            validate_sni(sni)
+        except ValueError as exc:
+            raise ValueError(f"сервер {idx + 1} ({srv.get('ep')}): {exc}")
+        insecure = bool(srv.get("tls_insecure"))
+        if (sni or insecure) and tr != "tls":
+            raise ValueError(f"сервер {idx + 1} ({srv.get('ep')}): tls_sni/tls_insecure требуют transport = \"tls\"")
+        pname = name or host
+        if len(servers) > 1:
+            pname = f"{pname} · {idx + 1}"
+        p: dict = {
+            "name": pname,
+            "type": VS,
+            "host": host,
+            "port": port,
+            "raw": raw if len(servers) == 1 else "",
+            "fields": {},
+        }
+        if tr == "tls":
+            p["transport"] = "tls"
+            if sni:
+                p["tls_sni"] = sni
+            if insecure:
+                p["tls_insecure"] = True
+        if pub:
+            p["fields"]["pub"] = pub
+        if client_priv:
+            p["client_priv"] = client_priv
+        out.append(p)
+    return out
+
+
+def parse_link(raw: str) -> dict:
+    raw = raw.strip().replace("\n", "")
+    if raw.startswith("hy2://"):
+        raw = "hysteria2://" + raw[len("hy2://"):]
+    scheme, sep, rest = raw.partition("://")
+    if not sep:
+        raise ValueError("не ссылка с схемой (scheme://...)")
+    if scheme.lower() == "wysteria":
+        scheme = VS
+    scheme = scheme.lower()
+    if scheme == VS and looks_like_bundle(raw):
+        profs = parse_wisteria_bundle(raw)
+        if len(profs) == 1:
+            return profs[0]
+        raise ValueError(f"набор содержит {len(profs)} серверов — добавь его целиком, он развернётся в {len(profs)} профилей")
+    name = ""
+    i = rest.rfind("#")
+    if i >= 0:
+        name = unescape(rest[i + 1:])
+        rest = rest[:i]
+    query: dict[str, str] = {}
+    i = rest.find("?")
+    if i >= 0:
+        query = parse_query(rest[i + 1:])
+        rest = rest[:i]
+    userinfo = ""
+    i = rest.rfind("@")
+    if i >= 0:
+        userinfo = rest[:i]
+        rest = rest[i + 1:]
+    host, port = split_host_port(rest)
+    p: dict = {
+        "name": name,
+        "type": scheme,
+        "host": host,
+        "port": port,
+        "raw": raw,
+        "fields": {},
+    }
+    p = parse_dispatch(p, scheme, userinfo, rest, query)
+    if not p.get("name"):
+        p["name"] = profile_endpoint(p)
+    return p
+
+
+SUPPORTED = ("ss", "vmess", "vless", "trojan", "hysteria2", "tuic", "wisteria")
+
+
+def parse_dispatch(p: dict, scheme: str, userinfo: str, rest: str, q: dict[str, str]) -> dict:
+    if scheme == "ss":
+        return parse_ss(p, userinfo, rest, q)
+    if scheme == "vmess":
+        return parse_vmess(p, userinfo, rest)
+    if scheme == "vless":
+        return parse_vless(p, userinfo, q)
+    if scheme == "trojan":
+        return parse_trojan(p, userinfo, q)
+    if scheme == "hysteria2":
+        return parse_hysteria2(p, userinfo, q)
+    if scheme == "tuic":
+        return parse_tuic(p, userinfo, q)
+    if scheme == VS:
+        return parse_wisteria(p, userinfo, q)
+    raise ValueError(f"неподдерживаемый протокол {scheme!r} (поддерживаются: ss, vmess, vless, trojan, hysteria2, tuic, wisteria)")
+
+
+def parse_ss(p: dict, userinfo: str, rest: str, q: dict[str, str]) -> dict:
+    if q.get("plugin"):
+        raise ValueError("ss: плагины (obfs/v2ray-plugin) пока не поддерживаются")
+    payload = userinfo or rest
+    dec = b64_flexible(payload)
+    if not dec:
+        raise ValueError("ss: не удалось декодировать base64-часть")
+    if not userinfo:
+        cred, found, hostport = dec.partition("@")
+        if not found:
+            raise ValueError("ss: в legacy-формате ожидался @ внутри base64")
+        method, found, password = cred.partition(":")
+        if not found:
+            raise ValueError("ss: ожидался формат method:password")
+        host, port = split_host_port(hostport)
+        p["host"], p["port"] = host, port
+        p["type"] = "ss"
+        p["fields"] = {"method": method, "password": password}
+        return p
+    method, found, password = dec.partition(":")
+    if not found:
+        raise ValueError("ss: ожидался формат method:password")
+    p["type"] = "ss"
+    p["fields"] = {"method": method, "password": password}
+    return p
+
+
+def parse_vmess(p: dict, userinfo: str, rest: str) -> dict:
+    dec = b64_flexible(userinfo or rest)
+    if not dec:
+        raise ValueError("vmess: не удалось декодировать base64-тело")
+    try:
+        v = json.loads(dec)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"vmess: JSON: {exc}")
+    try:
+        port = int(str(v.get("port") or "0"))
+    except ValueError:
+        port = 0
+    if port <= 0:
+        raise ValueError(f"vmess: некорректный порт {v.get('port')!r}")
+    p["type"] = "vmess"
+    p["host"] = str(v.get("add") or p["host"])
+    p["port"] = port
+    if not p.get("name") and v.get("ps"):
+        p["name"] = str(v["ps"])
+    f = {
+        "uuid": str(v.get("id") or ""),
+        "security": str(v.get("scy") or "auto"),
+        "alter_id": str(v.get("aid") or "0"),
+        "transport": str(v.get("net") or "tcp"),
+    }
+    if v.get("host"):
+        f["ws_host"] = str(v["host"])
+    if v.get("path"):
+        f["path"] = str(v["path"])
+    if str(v.get("tls") or "").lower() in ("tls", "true", "1"):
+        f["tls"] = "1"
+        f["sni"] = str(v.get("sni") or v.get("host") or "")
+    p["fields"] = f
+    return p
+
+
+def parse_vless(p: dict, userinfo: str, q: dict[str, str]) -> dict:
+    if not userinfo:
+        raise ValueError("vless: пустой uuid")
+    p["type"] = "vless"
+    p["fields"] = {
+        "uuid": userinfo,
+        "encryption": q.get("encryption") or "none",
+        "security": q.get("security", ""),
+        "sni": q.get("sni", ""),
+        "fingerprint": q.get("fp", ""),
+        "public_key": q.get("pbk", ""),
+        "short_id": q.get("sid", ""),
+        "spider_x": q.get("spx", ""),
+        "flow": q.get("flow", ""),
+        "transport": q.get("type") or "tcp",
+        "path": q.get("path", ""),
+        "service_name": q.get("serviceName", ""),
+        "ws_host": q.get("host", ""),
+        "alpn": q.get("alpn", ""),
+    }
+    return p
+
+
+def parse_trojan(p: dict, userinfo: str, q: dict[str, str]) -> dict:
+    if not userinfo:
+        raise ValueError("trojan: пустой пароль")
+    p["type"] = "trojan"
+    p["fields"] = {
+        "password": unescape(userinfo),
+        "sni": q.get("sni", ""),
+        "transport": q.get("type") or "tcp",
+        "path": q.get("path", ""),
+        "ws_host": q.get("host", ""),
+        "alpn": q.get("alpn", ""),
+        "security": "tls",
+    }
+    return p
+
+
+def parse_hysteria2(p: dict, userinfo: str, q: dict[str, str]) -> dict:
+    if not userinfo:
+        raise ValueError("hysteria2: пустой пароль аутентификации")
+    p["type"] = "hysteria2"
+    p["fields"] = {
+        "password": unescape(userinfo),
+        "sni": q.get("sni", ""),
+        "insecure": normalize_bool(q.get("insecure", "")),
+        "obfs": q.get("obfs", ""),
+        "obfs_password": q.get("obfs-password") or q.get("obfs_password") or "",
+        "alpn": q.get("alpn", ""),
+        "pin_sha256": q.get("pinSHA256", ""),
+    }
+    return p
+
+
+def parse_tuic(p: dict, userinfo: str, q: dict[str, str]) -> dict:
+    uuid, _, password = unescape(userinfo).partition(":")
+    if not uuid:
+        raise ValueError("tuic: пустой uuid")
+    p["type"] = "tuic"
+    p["fields"] = {
+        "uuid": uuid,
+        "password": password,
+        "congestion_control": q.get("congestion_control") or "bbr",
+        "udp_relay_mode": q.get("udp_relay_mode") or "native",
+        "sni": q.get("sni", ""),
+        "alpn": q.get("alpn", ""),
+        "insecure": normalize_bool(q.get("insecure", "")),
+    }
+    return p
+
+
+def valid_obf_uint(v: str) -> bool:
+    return bool(UINT_RE.match(v or ""))
+
+def valid_obf_float(v: str) -> bool:
+    return bool(FLOAT_RE.match(v or ""))
+
+
+def validate_sni(s: str) -> None:
+    if not s:
+        return
+    if len(s) > 253:
+        raise ValueError(f"tls_sni {s!r} длиннее 253 символов")
+    if is_ip(s):
+        raise ValueError(f"tls_sni {s!r} — IP-адрес: нужен домен")
+    for label in s.split("."):
+        if not label:
+            raise ValueError(f"tls_sni {s!r}: пустая метка")
+        if len(label) > 63:
+            raise ValueError(f"tls_sni {s!r}: метка {label!r} длиннее 63 символов")
+        if not re.fullmatch(r"[A-Za-z0-9-]+", label):
+            raise ValueError(f"tls_sni {s!r}: недопустимый символ в метке {label!r}")
+        if label[0] == "-" or label[-1] == "-":
+            raise ValueError(f"tls_sni {s!r}: метка {label!r} не должна начинаться или заканчиваться дефисом")
+
+
+def parse_wisteria(p: dict, userinfo: str, q: dict[str, str]) -> dict:
+    if not p.get("port"):
+        raise ValueError("wisteria: нужен порт сервера (host:port)")
+    p["type"] = VS
+    pub = ""
+    if userinfo:
+        try:
+            pub = base64.b64encode(decode_key32(unescape(userinfo))).decode()
+        except ValueError:
+            raise ValueError("wisteria: публичный ключ сервера должен быть base64 из 32 байт")
+    if pub:
+        p["fields"]["pub"] = pub
+
+    def pair(key: str, lo: str, hi: str) -> None:
+        v = q.get(key, "")
+        if not v:
+            return
+        a, found, b = v.partition("-")
+        if not found:
+            raise ValueError(f"wisteria: {key} ожидался как min-max")
+        for x in (a, b):
+            if not valid_obf_uint(x):
+                raise ValueError(f"wisteria: {key} = {v!r} — нужны неотрицательные целые min-max")
+        p["fields"][lo], p["fields"][hi] = a, b
+
+    pair("pad", "min_pad", "max_pad")
+    pair("filler", "filler_min", "filler_max")
+    for k in ("min_pad", "max_pad", "jitter_us", "jitter_ms", "coalesce_ms",
+              "mimic", "filler_min", "filler_max", "filler_ratio", "rekey", "pow"):
+        v = q.get(k, "")
+        if v:
+            if not valid_obf_uint(v):
+                raise ValueError(f"wisteria: {k} = {v!r} — нужно неотрицательное целое")
+            p["fields"][k] = v
+    for k in ("obf_mu", "obf_sigma", "dir_balance"):
+        v = q.get(k, "")
+        if v:
+            if not valid_obf_float(v):
+                raise ValueError(f"wisteria: {k} = {v!r} — нужно число (TOML float)")
+            p["fields"][k] = v
+    lvl = q.get("lvl", "").strip()
+    if lvl:
+        if lvl not in KNOWN_PRESETS:
+            raise ValueError(f"wisteria: lvl = {lvl!r} — нужен fast|balance|stealth")
+        p["fields"]["preset"] = lvl
+    tr = q.get("transport", "").strip()
+    if tr == "tls":
+        p["transport"] = "tls"
+    elif tr not in ("", "tcp"):
+        raise ValueError(f"wisteria: transport = {tr!r} — нужен «tcp» или «tls»")
+    sni = q.get("tls_sni", "").strip()
+    if sni:
+        validate_sni(sni)
+        p["tls_sni"] = sni
+    insecure = q.get("tls_insecure", "").strip().lower()
+    if insecure in ("1", "true", "yes"):
+        p["tls_insecure"] = True
+    elif insecure not in ("", "0", "false", "no"):
+        raise ValueError(f"wisteria: tls_insecure = {insecure!r} — нужен 1 или 0")
+    if p.get("transport") != "tls" and (p.get("tls_sni") or p.get("tls_insecure")):
+        raise ValueError('wisteria: tls_sni/tls_insecure требуют transport = "tls"')
+    return p
+
+
+def normalize_tls(p: dict) -> None:
+    if profile_type(p) != VS:
+        return
+    tr = str(p.get("transport") or "").strip()
+    if tr in ("", "tcp"):
+        p.pop("transport", None)
+    elif tr == "tls":
+        p["transport"] = "tls"
+    else:
+        raise ValueError(f'transport должен быть "tcp" или "tls", получено {tr!r}')
+    sni = str(p.get("tls_sni") or "").strip()
+    validate_sni(sni)
+    if sni:
+        p["tls_sni"] = sni
+    else:
+        p.pop("tls_sni", None)
+    if p.get("transport") != "tls":
+        p.pop("tls_insecure", None)
+        if sni:
+            raise ValueError('tls_sni/tls_insecure требуют transport = "tls"')
+
+
+def parse_link_all(raw: str) -> list[dict]:
+    if looks_like_bundle(raw):
+        return parse_wisteria_bundle(raw)
+    return [parse_link(raw)]
+
+
+# ------------------------------------------------------------------ add/save
+
+def generate_x25519() -> tuple[str, str]:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    except ImportError:
+        raise RuntimeError(
+            "для wisteria-профиля нужен ключ, а python-модуль cryptography не установлен "
+            "(sudo pacman -S python-cryptography)"
+        )
+    priv = bytearray(os.urandom(32))
+    priv[0] &= 248
+    priv[31] &= 127
+    priv[31] |= 64
+    key = X25519PrivateKey.from_private_bytes(bytes(priv))
+    pub = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return base64.b64encode(bytes(priv)).decode(), base64.b64encode(pub).decode()
+
+
+def clean_profile(p: dict) -> dict:
+    """Rebuild in the app's field order and drop empty omitempty fields."""
+    order = ("id", "name", "type", "host", "port", "raw", "fields",
+             "client_priv", "created_at", "latency_ms", "sub_id",
+             "transport", "tls_sni", "tls_insecure")
+    out: dict = {}
+    for key in order:
+        if key not in p:
+            continue
+        val = p[key]
+        if val in ("", None, {}, []):
+            continue
+        if key == "tls_insecure" and not val:
+            continue
+        out[key] = val
+    for key, val in p.items():
+        if key not in out and key not in order and val not in ("", None, {}, []):
+            out[key] = val
+    return out
+
+
+def add_profiles(profiles: list[dict]) -> list[dict]:
+    """Add parsed profiles to the store; returns the profiles that were new."""
+    store = load_store()
+    existing = store.get("profiles") or []
+    added: list[dict] = []
+    for p in profiles:
+        normalize_tls(p)
+        raw = p.get("raw") or ""
+        if raw:
+            dup = next((x for x in existing if x.get("raw") == raw and x.get("type") == p.get("type")), None)
+            if dup is not None:
+                continue
+        p["id"] = new_id()
+        if profile_type(p) == VS and not p.get("client_priv"):
+            p["client_priv"], _ = generate_x25519()
+        p["created_at"] = now_iso()
+        p = clean_profile(p)
+        existing.append(p)
+        added.append(p)
+    if added:
+        store["profiles"] = existing
+        if not store.get("active"):
+            store["active"] = added[0]["id"]
+        save_store(store)
+    return added
+
+
+def add_text(text: str, lang: str = "ru") -> tuple[int, str]:
+    """Add a pasted link (or several) or a subscription URL."""
+    text = text.strip()
+    if not text:
+        raise ValueError("пустая строка")
+    low = text.lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        return add_subscription(text, lang)
+    profs: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        profs.extend(parse_link_all(line))
+    if not profs:
+        raise ValueError(tr2(lang, "ни одной ссылки в строке", "no links in the input"))
+    added = add_profiles(profs)
+    if not added:
+        return 0, tr2(lang, "такой профиль уже есть", "already added")
+    names = ", ".join(profile_name(p) for p in added[:3])
+    if len(added) > 3:
+        more = tr2(lang, f" и ещё {len(added) - 3}", f" and {len(added) - 3} more")
+    else:
+        more = ""
+    if lang == "en":
+        return len(added), f"added {len(added)}: {names}{more}"
+    return len(added), f"добавлено {len(added)}: {names}{more}"
+
+
+# ------------------------------------------------------------- subscriptions
+
+_HWID_CACHE: str | None = None
+
+
+def go_arch() -> str:
+    import platform
+    return {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "i386": "386",
+        "i686": "386",
+        "armv7l": "arm",
+    }.get(platform.machine().lower(), platform.machine().lower())
+
+
+def _physical_macs() -> list[str]:
+    out = []
+    base = Path("/sys/class/net")
+    try:
+        names = sorted(p.name for p in base.iterdir())
+    except OSError:
+        return out
+    for name in names:
+        low = name.lower()
+        if low.startswith(("docker", "veth", "br-", "virbr", "wg", "tun", "wisteria")):
+            continue
+        try:
+            flags = int((base / name / "flags").read_text().strip(), 16)
+            if flags & 0x8:  # IFF_LOOPBACK
+                continue
+            mac = (base / name / "address").read_text().strip().lower()
+        except (OSError, ValueError):
+            continue
+        if mac and mac != "00:00:00:00:00:00" and len(mac) == 17:
+            out.append(mac)
+    return sorted(out)
+
+
+def _hardware_material() -> str:
+    parts: list[str] = []
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            v = Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if v:
+            parts.append("mid:" + v)
+            break
+    try:
+        v = Path("/sys/class/dmi/id/product_uuid").read_text(encoding="utf-8").strip()
+        if v:
+            parts.append("uuid:" + v.lower())
+    except OSError:
+        pass
+    if not parts:
+        macs = _physical_macs()
+        if macs:
+            parts.append("macs:" + ",".join(macs))
+    return "|".join(parts)
+
+
+def device_id() -> str:
+    """Same HWID the app sends to subscription endpoints (hwid.go)."""
+    global _HWID_CACHE
+    if _HWID_CACHE:
+        return _HWID_CACHE
+    raw = _hardware_material()
+    if not raw:
+        path = CFG / "device_id"
+        try:
+            raw = "persisted:" + path.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw = ""
+        if raw == "persisted:":
+            value = os.urandom(16).hex()
+            try:
+                CFG.mkdir(parents=True, exist_ok=True)
+                path.write_text(value + "\n", encoding="utf-8")
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            raw = "persisted:" + value
+    if not raw:
+        raw = f"fallback:linux:{go_arch()}:{socket.gethostname()}"
+    _HWID_CACHE = hashlib.sha256(("wisteria-hwid-v1:" + raw).encode("utf-8")).hexdigest()[:32]
+    return _HWID_CACHE
+
+
+def sub_userinfo(raw: str) -> dict | None:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    out: dict = {}
+    for part in re.split(r"[;,]", raw):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        try:
+            n = int(v.strip())
+        except ValueError:
+            continue
+        k = k.strip().lower()
+        if k in ("upload", "download", "total", "expire"):
+            out[k] = n
+    return out or None
+
+
+def fetch_subscription(url: str) -> tuple[list[dict], str, dict | None, int]:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("подписка должна быть http(s)-URL")
+    headers = {
+        "User-Agent": "WisteriaDesktop/1.0",
+        "X-Device-ID": device_id(),
+        "X-Device-Name": socket.gethostname() or "Wisteria-linux",
+        "X-Device-OS": "linux",
+    }
+    req = urllib.request.Request(url.strip(), headers=headers)
+    # Subscription endpoints are admin panels; the desktop app fetches them
+    # directly, without the tunnel. Going through the VPN proxy can make a
+    # panel on the VPN host itself unreachable (and breaks when VPN is off).
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=15) as resp:
+            body = resp.read(4 * 1024 * 1024 + 1)
+            headers = resp.headers
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            msg = ""
+            try:
+                msg = exc.read(512).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            if msg and not msg.startswith("<"):
+                raise ValueError(f"доступ запрещён (403): {msg}")
+            raise ValueError("доступ запрещён (403) — возможно, превышен лимит устройств")
+        raise ValueError(f"сервер ответил {exc.code} {exc.reason}")
+    except Exception as exc:
+        raise ValueError(f"загрузка: {exc}")
+    if status != 200:
+        raise ValueError(f"сервер ответил {status}")
+    if len(body) > 4 * 1024 * 1024:
+        raise ValueError("тело подписки слишком большое (>4 МБ)")
+    text = body.decode("utf-8", "replace")
+    title = str(headers.get("Profile-Title") or "").strip()
+    if title.lower().startswith("base64:"):
+        title = b64_flexible(title[7:].strip()).strip()
+    userinfo = sub_userinfo(headers.get("Subscription-Userinfo") or "")
+
+    compact = re.sub(r"\s+", "", text)
+    decoded = b64_flexible(compact) if compact else ""
+    if decoded and "://" in decoded:
+        text = decoded
+
+    profs: list[dict] = []
+    skipped = 0
+    saw_html = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        low = line.lower()
+        if low.startswith("<!doctype") or low.startswith("<html"):
+            saw_html = True
+            continue
+        try:
+            profs.extend(parse_link_all(line))
+        except Exception:
+            skipped += 1
+    if not profs:
+        if saw_html:
+            raise ValueError("подписка вернула HTML-страницу, а не список ссылок")
+        raise ValueError(f"в подписке нет ни одной распознанной ссылки (пропущено строк: {skipped})")
+    return profs, title, userinfo, skipped
+
+
+def sub_key(p: dict) -> str:
+    return f"{profile_type(p)}|{profile_endpoint(p)}"
+
+
+def add_subscription(url: str, lang: str = "ru") -> tuple[int, str]:
+    fresh, title, userinfo, _skipped = fetch_subscription(url)
+    store = load_store()
+    subs = store.get("subs") or []
+    parsed = urllib.parse.urlparse(url)
+    sub = next((s for s in subs if s.get("url") == url), None)
+    if sub is None:
+        sub = {"id": new_id(),
+               "name": title or parsed.hostname or tr2(lang, "подписка", "subscription"),
+               "url": url}
+        subs.append(sub)
+    elif title and (not sub.get("name") or sub.get("name") == parsed.hostname):
+        sub["name"] = title
+    sub_id = sub["id"]
+    old = [p for p in store.get("profiles") or [] if p.get("sub_id") == sub_id]
+    others = [p for p in store.get("profiles") or [] if p.get("sub_id") != sub_id]
+    reusable = {sub_key(p): p for p in old}
+    added = 0
+    now = now_iso()
+    for np in fresh:
+        normalize_tls(np)
+        np["sub_id"] = sub_id
+        ex = reusable.pop(sub_key(np), None)
+        if ex is not None:
+            np["id"] = ex.get("id") or new_id()
+            np["created_at"] = ex.get("created_at") or now
+            if "latency_ms" in ex:
+                np["latency_ms"] = ex["latency_ms"]
+            if profile_type(np) == VS and ex.get("client_priv"):
+                np["client_priv"] = ex["client_priv"]
+        else:
+            np["id"] = new_id()
+            np["created_at"] = now
+            added += 1
+        if profile_type(np) == VS and not np.get("client_priv"):
+            np["client_priv"], _ = generate_x25519()
+        others.append(clean_profile(np))
+    store["profiles"] = others
+    sub["count"] = len(fresh)
+    sub["updated_at"] = now
+    sub["error"] = ""
+    if userinfo:
+        sub["userinfo"] = userinfo
+    store["subs"] = subs
+    if store.get("active") and not find_profile(store, store["active"]):
+        store["active"] = others[0]["id"] if others else ""
+    save_store(store)
+    name = sub.get("name") or tr2(lang, "подписка", "subscription")
+    if lang == "en":
+        return added, f'subscription "{name}": +{added} new, {len(fresh)} total'
+    return added, f"подписка «{name}»: +{added} новых, всего {len(fresh)}"
+
+
+# ------------------------------------------------------------------ renderers
+
+def qstr(v: str) -> str:
+    return json.dumps(str(v), ensure_ascii=False)
+
+
+def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: str) -> str:
+    if profile_type(p) != VS:
+        raise ValueError("профиль не wisteria")
+    priv = str(p.get("client_priv") or "")
+    if not priv:
+        raise ValueError("у профиля нет client key (static_private)")
+    f = p.get("fields") or {}
+    for k in ("min_pad", "max_pad", "jitter_us", "jitter_ms", "coalesce_ms",
+              "mimic", "filler_min", "filler_max", "filler_ratio", "rekey", "pow"):
+        v = str(f.get(k) or "")
+        if v and not valid_obf_uint(v):
+            raise ValueError(f"wisteria: {k} = {v!r} — нужно неотрицательное целое")
+    for k in ("obf_mu", "obf_sigma", "dir_balance"):
+        v = str(f.get(k) or "")
+        if v and not valid_obf_float(v):
+            raise ValueError(f"wisteria: {k} = {v!r} — нужно число (TOML float)")
+    normalize_tls(p)
+    tls = p.get("transport") == "tls"
+    ep = profile_endpoint(p)
+    host = str(p.get("host") or "")
+    pub = str(f.get("pub") or "")
+    out: list[str] = []
+    w = out.append
+    w("[client]")
+    w(f"socks5_listen = {qstr(socks_listen)}")
+    w("")
+    w("[server]")
+    w(f"endpoint  = {qstr(ep)}")
+    w(f"transport = {qstr('tls' if tls else 'tcp')}")
+    w("")
+    if pub or tls:
+        w("[[servers]]")
+        w(f"endpoint   = {qstr(ep)}")
+        w("weight     = 1")
+        if pub:
+            w(f"public_key = {qstr(pub)}")
+        if tls:
+            w('transport  = "tls"')
+            sni = str(p.get("tls_sni") or "")
+            if sni and sni != host:
+                w(f"tls_sni    = {qstr(sni)}")
+            if p.get("tls_insecure"):
+                w("tls_insecure = true")
+        w("")
+    w("[crypto]")
+    w('pattern              = "auto"')
+    w(f"static_private       = {qstr(priv)}")
+    w(f"server_static_public = {qstr(pub)}")
+    w("")
+    w("[relay]")
+    w('mode = "direct"')
+    w('selection = "latency"')
+    w("backoff_initial_ms = 500")
+    w("backoff_max_ms = 30000")
+    w("probe_interval_sec = 30")
+    w("probe_timeout_sec = 3")
+    w("")
+    preset = str(f.get("preset") or default_preset or "")
+    if preset not in KNOWN_PRESETS:
+        preset = ""
+    any_obf = bool(preset)
+    w("[obfuscation]")
+    if preset:
+        w(f"lvl = {qstr(preset)}")
+    if f.get("obf_mu"):
+        w(f"mu_log = {f['obf_mu']}")
+        any_obf = True
+    if f.get("obf_sigma"):
+        w(f"sigma = {f['obf_sigma']}")
+        any_obf = True
+    if f.get("min_pad"):
+        w(f"min_pad = {f['min_pad']}")
+        w(f"max_pad = {f.get('max_pad') or f['min_pad']}")
+        any_obf = True
+    if f.get("jitter_us"):
+        w(f"jitter_micro_ms = {f['jitter_us']}")
+        any_obf = True
+    if f.get("jitter_ms"):
+        w(f"jitter_mean_ms = {f['jitter_ms']}")
+        any_obf = True
+    if f.get("coalesce_ms"):
+        w(f"coalesce_ms = {f['coalesce_ms']}")
+        any_obf = True
+    if f.get("mimic"):
+        w(f"mimic_tls = {f['mimic']}")
+        any_obf = True
+    if f.get("filler_min"):
+        w(f"filler_min = {f['filler_min']}")
+        w(f"filler_max = {f.get('filler_max') or f['filler_min']}")
+        any_obf = True
+    if f.get("filler_ratio"):
+        w(f"filler_ratio = {f['filler_ratio']}")
+        any_obf = True
+    if f.get("dir_balance"):
+        w(f"dir_balance = {f['dir_balance']}")
+        any_obf = True
+    if f.get("rekey"):
+        w(f"rekey_frames = {f['rekey']}")
+        any_obf = True
+    if f.get("pow"):
+        w("# server requires PoW: difficulty carried in crypto config")
+    if not any_obf:
+        w("# server defaults")
+    w("")
+    w("[routing]")
+    w(f"mode = {qstr('bypass_ru' if bypass_ru else 'global')}")
+    return "\n".join(out) + "\n"
+
+
+def valid_route_domain(d: str) -> bool:
+    if not d or len(d) > 253 or any(ch in d for ch in "/: "):
+        return False
+    for part in d.split("."):
+        if not part or not re.fullmatch(r"[A-Za-z0-9_-]+", part):
+            return False
+    return True
+
+
+def parse_route_list(raw: str) -> tuple[list[str], list[str]]:
+    domains: list[str] = []
+    cidrs: list[str] = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        for tok in re.split(r"[,;\s]+", line):
+            e = tok.strip().rstrip(".")
+            if not e:
+                continue
+            if "/" in e:
+                try:
+                    import ipaddress
+                    ipaddress.ip_network(e, strict=False)
+                    cidrs.append(e)
+                except ValueError:
+                    pass
+                continue
+            if is_ip(e):
+                cidrs.append(e)
+            elif valid_route_domain(e):
+                domains.append(e.lower())
+    return domains, cidrs
+
+
+def parse_dns_url(raw: str) -> tuple[str, str, int | None]:
+    addr = (raw or "").strip()
+    if not addr:
+        return "udp", "8.8.8.8", None
+    if addr.lower() == "local":
+        return "local", "", None
+    parsed = urllib.parse.urlparse(addr)
+    typ = (parsed.scheme or "udp").lower()
+    if typ not in ("udp", "tcp", "tls", "https", "quic", "h3"):
+        typ = "udp"
+    host = parsed.hostname or ""
+    port = parsed.port if parsed.port and 1 <= parsed.port <= 65535 else None
+    if not host:
+        host, _, port_s = addr.partition(":")
+        if port_s.isdigit():
+            port = int(port_s)
+    if not host:
+        return "udp", "8.8.8.8", None
+    return typ, host, port
+
+
+def singbox_caps(binary: str) -> tuple[bool, bool]:
+    try:
+        out = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"version\s+(\d+)\.(\d+)", out)
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)))
+            return ver >= (1, 11), ver >= (1, 12)
+    except Exception:
+        pass
+    return True, True
+
+
+def singbox_config(p: dict, settings: dict) -> dict:
+    f = p.get("fields") or {}
+    o: dict = {"tag": "proxy", "server": str(p.get("host") or ""), "server_port": int(p.get("port") or 0)}
+    t = profile_type(p)
+
+    def mark_tls() -> None:
+        tls = o.get("tls")
+        if not isinstance(tls, dict):
+            tls = {"enabled": True}
+        if f.get("sni") and tls.get("server_name") is None:
+            tls["server_name"] = f["sni"]
+        if f.get("alpn") and tls.get("alpn") is None:
+            tls["alpn"] = str(f["alpn"]).split(",")
+        if f.get("insecure") == "1" or f.get("allowInsecure") == "1":
+            tls["insecure"] = True
+        if f.get("fingerprint") and tls.get("utls") is None:
+            tls["utls"] = {"enabled": True, "fingerprint": f["fingerprint"]}
+        o["tls"] = tls
+
+    def apply_tls(force: bool) -> None:
+        sec = str(f.get("security") or "")
+        if not (force or sec in ("tls", "reality") or f.get("public_key")):
+            return
+        mark_tls()
+        if sec == "reality" or f.get("public_key"):
+            o["tls"]["reality"] = {
+                "enabled": True,
+                "public_key": f.get("public_key", ""),
+                "short_id": f.get("short_id", ""),
+            }
+
+    def apply_transport() -> None:
+        tr = str(f.get("transport") or "")
+        if tr == "ws":
+            x: dict = {"type": "ws"}
+            if f.get("path"):
+                x["path"] = f["path"]
+            if f.get("ws_host"):
+                x["headers"] = {"Host": f["ws_host"]}
+            o["transport"] = x
+        elif tr == "httpupgrade":
+            x = {"type": "httpupgrade"}
+            if f.get("path"):
+                x["path"] = f["path"]
+            if f.get("ws_host"):
+                x["host"] = f["ws_host"]
+            o["transport"] = x
+        elif tr == "grpc":
+            x = {"type": "grpc"}
+            if f.get("service_name"):
+                x["service_name"] = f["service_name"]
+            o["transport"] = x
+        elif tr in ("http", "h2"):
+            x = {"type": "http"}
+            if f.get("path"):
+                x["path"] = f["path"]
+            if f.get("ws_host"):
+                x["host"] = [f["ws_host"]]
+            o["transport"] = x
+
+    if t == "ss":
+        o["type"] = "shadowsocks"
+        o["method"] = f.get("method", "")
+        o["password"] = f.get("password", "")
+    elif t == "vmess":
+        o["type"] = "vmess"
+        o["uuid"] = f.get("uuid", "")
+        o["security"] = f.get("security") or "auto"
+        try:
+            o["alter_id"] = int(f.get("alter_id") or 0)
+        except ValueError:
+            o["alter_id"] = 0
+        apply_tls(False)
+        if f.get("tls") == "1":
+            mark_tls()
+        apply_transport()
+    elif t == "vless":
+        o["type"] = "vless"
+        o["uuid"] = f.get("uuid", "")
+        if f.get("flow"):
+            o["flow"] = f["flow"]
+        apply_tls(False)
+        apply_transport()
+    elif t == "trojan":
+        o["type"] = "trojan"
+        o["password"] = f.get("password", "")
+        apply_tls(True)
+        apply_transport()
+    elif t == "hysteria2":
+        o["type"] = "hysteria2"
+        o["password"] = f.get("password", "")
+        if f.get("obfs"):
+            o["obfs"] = {"type": f["obfs"], "password": f.get("obfs_password", "")}
+        apply_tls(True)
+    elif t == "tuic":
+        o["type"] = "tuic"
+        o["uuid"] = f.get("uuid", "")
+        o["password"] = f.get("password", "")
+        o["congestion_control"] = f.get("congestion_control") or "bbr"
+        o["udp_relay_mode"] = f.get("udp_relay_mode") or "native"
+        apply_tls(True)
+    else:
+        raise ValueError(f"sing-box не поддерживает тип {t!r}")
+    if not o["server"]:
+        raise ValueError("пустой адрес сервера")
+
+    binary = singbox_binary(settings)
+    modern, new_dns = singbox_caps(binary) if binary else (True, True)
+    direct_d, direct_c = parse_route_list(settings.get("route_direct") or "")
+    block_d, block_c = parse_route_list(settings.get("route_block") or "")
+    rules: list[dict] = []
+    if settings.get("bypass_lan"):
+        rules.append({"ip_is_private": True, "outbound": "direct"})
+    if direct_d:
+        rules.append({"domain_suffix": direct_d, "outbound": "direct"})
+    if direct_c:
+        rules.append({"ip_cidr": direct_c, "outbound": "direct"})
+    has_block = bool(block_d or block_c)
+
+    def block_rule(match: dict) -> dict:
+        if modern:
+            match["action"] = "reject"
+        else:
+            match["outbound"] = "block"
+        return match
+
+    if block_d:
+        rules.append(block_rule({"domain_suffix": block_d}))
+    if block_c:
+        rules.append(block_rule({"ip_cidr": block_c}))
+    outbounds = [o, {"type": "direct", "tag": "direct"}]
+    if has_block and not modern:
+        outbounds.append({"type": "block", "tag": "block"})
+    route: dict = {"final": "proxy"}
+    if rules:
+        route["rules"] = rules
+    cfg: dict = {
+        "log": {"level": settings.get("log_level") or "warn", "timestamp": True},
+        "inbounds": [{
+            "type": "mixed",
+            "tag": "in",
+            "listen": listen_host(settings),
+            "listen_port": local_port(settings),
+        }],
+        "outbounds": outbounds,
+        "route": route,
+    }
+    remote_dns = str(settings.get("remote_dns") or "").strip()
+    if new_dns:
+        servers: list[dict] = []
+        if remote_dns:
+            typ, host, port = parse_dns_url(remote_dns)
+            if typ == "local":
+                servers.append({"type": "local", "tag": "remote"})
+            else:
+                srv = {"type": typ, "tag": "remote", "server": host}
+                if port:
+                    srv["server_port"] = port
+                servers.append(srv)
+            route["default_domain_resolver"] = "remote"
+        else:
+            route["default_domain_resolver"] = "local"
+        servers.append({"type": "local", "tag": "local"})
+        cfg["dns"] = {"servers": servers}
+    elif remote_dns:
+        cfg["dns"] = {"servers": [{"tag": "remote", "address": remote_dns}]}
+        route["default_domain_resolver"] = "remote"
+    return cfg
+
+
+# --------------------------------------------------------------- process mgmt
+
+def ps_rows() -> list[tuple[int, str, str]]:
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,stat=,args="],
+                             capture_output=True, text=True, timeout=5)
+    except Exception:
+        return []
+    rows = []
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            rows.append((int(parts[0]), parts[1], parts[2]))
+        except ValueError:
+            continue
+    return rows
+
+
+def proc_alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+        return state != "Z"
+    except Exception:
+        return False
+
+
+def config_from_args(args: str) -> str | None:
+    m = re.search(r"--config(?:=|\s+)(\S+)", args)
+    if not m:
+        m = re.search(r"(?:^|\s)-c\s+(\S+)", args)
+    if not m:
+        return None
+    return m.group(1).strip("\"'")
+
+
+def managed_cores() -> list[tuple[int, str | None, str]]:
+    """(pid, profile_id, engine) for cores this app/TUI owns."""
+    out = []
+    for pid, st, args in ps_rows():
+        if st.startswith("Z"):
+            continue
+        argv = args.split()
+        if not argv:
+            continue
+        base = Path(argv[0]).name
+        if base not in CORE_BINARIES:
+            continue
+        cfg = config_from_args(args)
+        if not cfg:
+            continue
+        try:
+            resolved = Path(cfg).resolve()
+        except OSError:
+            resolved = Path(cfg)
+        if RUNTIME.resolve() not in resolved.parents:
+            continue
+        m = PROFILE_RE.search(resolved.name)
+        pid_profile = m.group(1) if m else None
+        out.append((pid, pid_profile, base))
+    return out
+
+
+def app_pids() -> list[int]:
+    out = []
+    for pid, st, args in ps_rows():
+        if st.startswith("Z"):
+            continue
+        argv = args.split()
+        if argv and Path(argv[0]).name.startswith("WisteriaDesktop"):
+            out.append(pid)
+    return out
+
+
+def close_app() -> None:
+    for pid in app_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and app_pids():
+        time.sleep(0.1)
+    for pid in app_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _signal_core(pid: int, sig: int) -> None:
+    try:
+        pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if pgid == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_cores(timeout: float = 5.0) -> None:
+    pids = [pid for pid, _, _ in managed_cores()]
+    for pid in pids:
+        _signal_core(pid, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(proc_alive(p) for p in pids):
+        time.sleep(0.1)
+    for pid in pids:
+        if proc_alive(pid):
+            _signal_core(pid, signal.SIGKILL)
+    time.sleep(0.25)
+    try:
+        STATUS.unlink()
+    except OSError:
+        pass
+
+
+def port_open(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.25)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def find_core(name: str, settings: dict) -> Path | None:
+    key = {"wisteria-client": "wisteria_core", "sing-box": "singbox_core"}.get(name)
+    cand: list[Path] = []
+    if key:
+        explicit = str(settings.get(key) or "").strip()
+        if explicit:
+            cand.append(Path(explicit))
+    cand.append(BIN_DIR / name)
+    if name == CORE_WISTERIA:
+        cand.extend(sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/bin/wisteria-client")))
+        cand.extend(sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/wisteria-client")))
+    for path in cand:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def wisteria_binary(settings: dict) -> Path:
+    p = find_core(CORE_WISTERIA, settings)
+    if not p:
+        raise RuntimeError("wisteria-client не найден (ожидался ~/.config/wisteria-desktop/bin/)")
+    return p
+
+
+def singbox_binary(settings: dict) -> Path | None:
+    return find_core(CORE_SINGBOX, settings)
+
+
+def write_config(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".profile-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def start_core(p: dict, settings: dict) -> int:
+    t = profile_type(p)
+    port = local_port(settings)
+    if t == VS:
+        core = wisteria_binary(settings)
+        cfg_path = RUNTIME / f"profile-{p['id']}.toml"
+        bypass = not bool(settings.get("no_bypass_ru"))
+        preset = str(settings.get("wisteria_preset") or "balance")
+        text = wisteria_toml(p, f"{listen_host(settings)}:{port}", bypass, preset)
+        write_config(cfg_path, text)
+        args = [str(core), "--config", str(cfg_path),
+                "--serverkey-cache", str(CFG / f"serverkey-{p['id']}.cache"),
+                "--status", str(STATUS), "--status-interval", "2"]
+    else:
+        core = singbox_binary(settings)
+        if core is None:
+            raise RuntimeError("sing-box не найден — положи бинарь в ~/.config/wisteria-desktop/bin/")
+        cfg_path = RUNTIME / f"profile-{p['id']}.json"
+        write_config(cfg_path, json.dumps(singbox_config(p, settings), ensure_ascii=False, indent=2) + "\n")
+        args = [str(core), "run", "-c", str(cfg_path)]
+
+    log_path = RUNTIME / "wisteria-tui-core.log"
+    try:
+        if log_path.stat().st_size > 5_000_000:
+            log_path.write_bytes(b"")
+    except OSError:
+        pass
+    with open(log_path, "ab", buffering=0) as log:
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                close_fds=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = ""
+            try:
+                tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-5:])
+            except Exception:
+                pass
+            raise RuntimeError(f"ядро упало (код {proc.returncode})" + (f": {tail}" if tail else ""))
+        if port_open(port):
+            break
+        time.sleep(0.2)
+    else:
+        _signal_core(proc.pid, signal.SIGTERM)
+        raise RuntimeError(f"ядро не открыло порт {port} за 15 с; лог {log_path}")
+    if t == VS:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                if time.time() - STATUS.stat().st_mtime < 3:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.2)
+    return proc.pid
+
+
+def set_active(store: dict, pid: str) -> None:
+    if store.get("active") != pid:
+        store["active"] = pid
+        save_store(store)
+
+
+def connect(p: dict, settings: dict) -> int:
+    store = load_store()
+    set_active(store, str(p["id"]))
+    try:
+        DISABLED.unlink()
+    except OSError:
+        pass
+    stop_cores()
+    return start_core(p, settings)
+
+
+def disconnect() -> None:
+    DISABLED.touch()
+    stop_cores()
+
+
+def exit_ip(settings: dict) -> str | None:
+    port = local_port(settings)
+    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV}
+    try:
+        res = subprocess.run(
+            ["curl", "-s", "-m", "6", "-x", f"socks5h://127.0.0.1:{port}",
+             "https://api.ipify.org"],
+            capture_output=True, text=True, timeout=9, env=env,
+        )
+        ip = res.stdout.strip()
+        return ip if re.fullmatch(r"[0-9a-fA-F:.]{3,64}", ip) else None
+    except Exception:
+        return None
+
+
+def read_status(settings: dict) -> dict:
+    try:
+        cores = managed_cores()
+    except Exception:
+        cores = []
+    running_id = cores[0][1] if cores else None
+    pid = cores[0][0] if cores else None
+    engine = cores[0][2] if cores else None
+    rtt = None
+    if running_id:
+        try:
+            store = load_store()
+            p = find_profile(store, running_id)
+            if p is not None and profile_type(p) != VS:
+                rtt = profile_latency(p)
+        except Exception:
+            pass
+        try:
+            if time.time() - STATUS.stat().st_mtime < 10:
+                data = json.loads(STATUS.read_text(encoding="utf-8"))
+                servers = data.get("servers") or []
+                if servers:
+                    best = next((s for s in servers if s.get("Reachable")), servers[0])
+                    if best.get("RTTMs"):
+                        rtt = int(best["RTTMs"])
+        except Exception:
+            pass
+    return {
+        "connected": bool(cores),
+        "profile_id": running_id,
+        "pid": pid,
+        "engine": engine,
+        "rtt": rtt,
+    }
+
+
+def ensure_active() -> int:
+    """Keep the ACTIVE profile alive (watchdog entry point).
+
+    Quiet on success, used by wisteria-watchdog for multiprotocol profiles.
+    Never fights the GUI app or the user's disconnect flag.
+    """
+    if DISABLED.exists():
+        return 0
+    if app_pids():
+        return 0
+    try:
+        store = load_store()
+        settings = load_settings()
+    except Exception as exc:
+        print(f"wisteria: {exc}", file=sys.stderr)
+        return 1
+    pid = store.get("active")
+    p = find_profile(store, pid) if pid else None
+    if p is None:
+        return 0
+    cores = managed_cores()
+    if cores:
+        running_id = cores[0][1]
+        if running_id == p.get("id") and port_open(local_port(settings)):
+            if profile_type(p) != VS:
+                return 0
+            try:
+                if time.time() - STATUS.stat().st_mtime <= 20:
+                    return 0
+            except OSError:
+                pass
+        print(f"wisteria: active profile {profile_name(p)} changed or core is dead — restarting", file=sys.stderr)
+    try:
+        connect(p, settings)
+        return 0
+    except Exception as exc:
+        print(f"wisteria: ensure failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def resolve_profile(query: str, profiles: list[dict]) -> dict:
+    q = (query or "").strip()
+    if q.isdigit():
+        idx = int(q) - 1
+        if 0 <= idx < len(profiles):
+            return profiles[idx]
+    for p in profiles:
+        if p.get("id") == q:
+            return p
+    exact = [p for p in profiles if profile_name(p).casefold() == q.casefold()]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        names = ", ".join(f"{profile_name(p)} ({profile_endpoint(p)})" for p in exact)
+        raise RuntimeError(f"неоднозначное имя {q!r}: {names}; укажи id или номер")
+    part = [p for p in profiles if q.casefold() in profile_name(p).casefold()]
+    if len(part) == 1:
+        return part[0]
+    if part:
+        names = ", ".join(f"{profile_name(p)} ({profile_endpoint(p)})" for p in part)
+        raise RuntimeError(f"подходит несколько: {names}; укажи id или номер")
+    raise RuntimeError(f"профиль {q!r} не найден")
+
+
+# -------------------------------------------------------------------- curses
+
+def init_colors() -> None:
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    pair = curses.init_pair
+    if getattr(curses, "COLORS", 0) >= 256:
+        pair(CP_ACCENT, 49, -1)
+        pair(CP_MUTED, 244, -1)
+        pair(CP_WARN, 214, -1)
+        pair(CP_ERR, 196, -1)
+        pair(CP_TEXT, 252, -1)
+        pair(CP_HEAD, 87, -1)
+    else:
+        pair(CP_ACCENT, curses.COLOR_GREEN, -1)
+        pair(CP_MUTED, curses.COLOR_WHITE, -1)
+        pair(CP_WARN, curses.COLOR_YELLOW, -1)
+        pair(CP_ERR, curses.COLOR_RED, -1)
+        pair(CP_TEXT, curses.COLOR_WHITE, -1)
+        pair(CP_HEAD, curses.COLOR_CYAN, -1)
+
+
+@dataclass
+class Button:
+    x1: int
+    x2: int
+    y: int
+    action: str
+
+
+class UI:
+    def __init__(self, scr, settings: dict):
+        self.scr = scr
+        self.settings = settings
+        self.store: dict = {"profiles": [], "subs": [], "active": ""}
+        self.profiles: list[dict] = []
+        self.cursor = 0
+        self.top = 0
+        self.active: str | None = None
+        self.state: dict = {"connected": False, "profile_id": None, "pid": None, "rtt": None}
+        self.ip: str | None = None
+        self.ip_busy = False
+        self.ip_at = 0.0
+        self.app = False
+        self.busy: str | None = None
+        self.busy_frame = 0
+        self.msg = ""
+        self.msg_kind = "info"
+        self.msg_at = 0.0
+        self.modal: dict | None = None
+        self.input_text = ""
+        self.lang = load_lang()
+        self.buttons: list[Button] = []
+        self.q: Queue = Queue()
+        self.last_state = 0.0
+        self.last_appcheck = 0.0
+        self.last_reload = 0.0
+        self._reload(initial=True)
+        if self.state["connected"] and DISABLED.exists():
+            try:
+                DISABLED.unlink()
+            except OSError:
+                pass
+
+    # -- data
+
+    def _reload(self, initial: bool = False) -> None:
+        try:
+            store = load_store()
+            self.settings = load_settings()
+            self.store = store
+            self.profiles = list(store.get("profiles") or [])
+            self.active = store.get("active") or None
+            if initial:
+                running = read_status(self.settings)["profile_id"]
+                target = running or self.active
+                ids = [p.get("id") for p in self.profiles]
+                self.cursor = ids.index(target) if target in ids else 0
+            else:
+                ids = [p.get("id") for p in self.profiles]
+                current = self.profiles[self.cursor].get("id") if self.profiles and self.cursor < len(self.profiles) else None
+                self.cursor = ids.index(current) if current in ids else max(0, min(self.cursor, len(self.profiles) - 1))
+        except Exception as exc:
+            self._say(str(exc), "err")
+        self._refresh()
+        self.last_reload = time.monotonic()
+
+    def _refresh(self) -> None:
+        now = time.monotonic()
+        if now - self.last_state > 0.8:
+            self.state = read_status(self.settings)
+            self.last_state = now
+        if now - self.last_appcheck > 4:
+            self.app = bool(app_pids())
+            self.last_appcheck = now
+        if self.state["connected"] and (not self.ip or now - self.ip_at > 12) and not self.ip_busy:
+            self._request_ip()
+
+    def _request_ip(self) -> None:
+        self.ip_busy = True
+        settings = dict(self.settings)
+
+        def work() -> None:
+            self.q.put(("ip", exit_ip(settings)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _say(self, text: str, kind: str = "info") -> None:
+        self.msg, self.msg_kind, self.msg_at = text, kind, time.monotonic()
+
+    def tr(self, key: str, **kw) -> str:
+        text = STRINGS.get(self.lang, STRINGS["ru"]).get(key)
+        if text is None:
+            text = STRINGS["ru"].get(key, key)
+        return text.format(**kw) if kw else text
+
+    def _toggle_lang(self) -> None:
+        self.lang = "en" if self.lang == "ru" else "ru"
+        save_lang(self.lang)
+        self._say(self.tr("msg_lang"))
+
+    def _selected(self) -> dict | None:
+        if self.profiles and 0 <= self.cursor < len(self.profiles):
+            return self.profiles[self.cursor]
+        return None
+
+    def _run_action(self, label: str, fn: str, ok: str, profile: dict | None = None) -> None:
+        if self.busy:
+            return
+        self.busy = label
+        self.modal = None
+        prof = profile or self._selected()
+        settings = dict(self.settings)
+
+        def work() -> None:
+            try:
+                if fn == "connect":
+                    if prof is None:
+                        raise RuntimeError("нет профиля")
+                    if app_pids():
+                        close_app()
+                    connect(prof, settings)
+                elif fn == "disconnect":
+                    if app_pids():
+                        close_app()
+                    disconnect()
+                self.q.put(("ok", ok))
+            except Exception as exc:
+                self.q.put(("err", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _run_add(self, text: str, close_first: bool = False) -> None:
+        if self.busy:
+            return
+        self.busy = self.tr("busy_add")
+        self.modal = None
+        lang = self.lang
+
+        def work() -> None:
+            try:
+                if close_first and app_pids():
+                    close_app()
+                count, msg = add_text(text, lang)
+                self.q.put(("added", (count, msg)))
+            except Exception as exc:
+                self.q.put(("err", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _run_delete(self, p: dict) -> None:
+        store = load_store()
+        profs = store.get("profiles") or []
+        store["profiles"] = [x for x in profs if x.get("id") != p.get("id")]
+        if store.get("active") == p.get("id"):
+            store["active"] = ""
+        save_store(store)
+        self._say(self.tr("msg_deleted", name=profile_name(p)), "ok")
+        self._reload()
+        self.ip = None
+        self.ip_at = 0.0
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                kind, payload = self.q.get_nowait()
+            except Empty:
+                break
+            if kind == "ip":
+                self.ip = payload
+                self.ip_busy = False
+                self.ip_at = time.monotonic()
+            elif kind == "ok":
+                self.busy = None
+                self._say(payload, "ok")
+                self._reload()
+                self.ip = None
+                self.ip_at = 0.0
+            elif kind == "added":
+                self.busy = None
+                count, msg = payload
+                self._say(msg, "ok" if count else "info")
+                self._reload()
+            elif kind == "err":
+                self.busy = None
+                self._say(payload, "err")
+
+    # -- drawing
+
+    def _put(self, y: int, x: int, text: str, attr: int = 0, limit: int | None = None) -> None:
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w - 1:
+            return
+        room = max(0, w - 1 - x)
+        if limit is not None:
+            room = min(room, limit)
+        if room <= 0:
+            return
+        try:
+            self.scr.addnstr(y, x, text, room, attr)
+        except curses.error:
+            pass
+
+    def _cp(self, pair: int) -> int:
+        try:
+            return curses.color_pair(pair)
+        except curses.error:
+            return 0
+
+    def _draw(self) -> None:
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        if not self.modal:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+        if h < 14 or w < 64:
+            self._put(0, 0, self.tr("too_small"), self._cp(CP_WARN))
+            return
+        accent = self._cp(CP_ACCENT) | curses.A_BOLD
+        head = self._cp(CP_HEAD) | curses.A_BOLD
+        muted = self._cp(CP_MUTED)
+        warn = self._cp(CP_WARN) | curses.A_BOLD
+        err = self._cp(CP_ERR) | curses.A_BOLD
+        text = self._cp(CP_TEXT)
+
+        self._put(0, 1, " WISTERIA", accent)
+        count = len(self.profiles)
+        avail, name_w, ep_w = table_widths(w, count)
+        if self.app:
+            right = self.tr("app_warn")
+            right_attr = warn
+        else:
+            right = "wisteria-app · terminal"
+            right_attr = muted
+        self._put(0, max(11, 1 + avail - len(right)), right, right_attr)
+
+        st = self.state
+        dot = "●" if st["connected"] else "○"
+        state = "CONNECTED" if st["connected"] else "OFF"
+        col = accent if st["connected"] else muted
+        self._put(1, 1, dot, col)
+        self._put(1, 3, state, col)
+        x = 3 + len(state) + 2
+        if self.busy:
+            spinner = "|/-\\"[self.busy_frame % 4]
+            self._put(1, x, f"{spinner} {self.busy}…", warn)
+        elif st["connected"]:
+            prof = find_profile(self.store, st["profile_id"] or "")
+            bits = []
+            if prof:
+                bits.append(profile_name(prof))
+                bits.append(profile_type(prof))
+            bits.append(f"exit {self.ip or '…'}")
+            if st["rtt"]:
+                bits.append(f"rtt {st['rtt']} ms")
+            if st["pid"] and w >= 80:
+                bits.append(f"pid {st['pid']}")
+            self._put(1, x, " · ".join(bits), muted)
+        else:
+            self._put(1, x, self.tr("vpn_off"), muted)
+
+        num_w = max(2, len(str(max(1, count))))
+        header = (f"  {self.tr('col_num'):>{num_w}}   {self.tr('col_name'):<{name_w}} "
+                  f"{self.tr('col_type'):<9} {self.tr('col_addr'):<{ep_w}} "
+                  f"{self.tr('col_ping'):>7}")
+        self._put(2, 1, header[:avail].ljust(avail), head)
+
+        y = 4
+        footer = h - 5
+        visible = max(1, footer - y)
+        if self.cursor < self.top:
+            self.top = self.cursor
+        if self.cursor >= self.top + visible:
+            self.top = self.cursor - visible + 1
+        self.top = max(0, min(self.top, max(0, count - visible)))
+
+        sep = "─" * avail
+        above = self.top
+        below = max(0, count - (self.top + visible))
+        if above or below:
+            tag = " " + " ".join(x for x in (f"↑{above}" if above else "",
+                                             f"↓{below}" if below else "") if x) + " "
+            sep = (sep[:max(0, avail - len(tag))] + tag)[:avail]
+        self._put(3, 1, sep, muted)
+
+        for idx in range(self.top, min(count, self.top + visible)):
+            p = self.profiles[idx]
+            selected = idx == self.cursor
+            running = st["connected"] and p.get("id") == st["profile_id"]
+            status = "●" if running else ("◉" if p.get("id") == self.active else "○")
+            line = table_row(selected, idx + 1, status, profile_name(p),
+                             profile_type(p), profile_endpoint(p),
+                             latency_text(p), num_w, name_w, ep_w, avail)
+            attr = curses.A_REVERSE | curses.A_BOLD if selected else text
+            self._put(y, 1, line, attr, avail)
+            y += 1
+        if not self.profiles:
+            self._put(y, 1, self.tr("empty"), muted)
+
+        # buttons
+        self.buttons = []
+        by = h - 4
+        if w >= 80:
+            specs = [
+                (self.tr("btn_connect"), "connect"),
+                (self.tr("btn_disconnect"), "disconnect"),
+                (self.tr("btn_add"), "add"),
+                (self.tr("btn_refresh"), "refresh"),
+                (self.tr("btn_quit"), "quit"),
+            ]
+        else:
+            specs = [
+                (self.tr("btn_on"), "connect"),
+                (self.tr("btn_off"), "disconnect"),
+                (self.tr("btn_add"), "add"),
+                (self.tr("btn_refresh"), "refresh"),
+                (self.tr("btn_quit"), "quit"),
+            ]
+        specs.append((self.lang.upper(), "lang"))
+        bx = 1
+        for label, action in specs:
+            txt = f"[ {label} ]"
+            attr = warn if action == "disconnect" else (muted if action == "lang" else accent)
+            self._put(by, bx, txt, attr)
+            self.buttons.append(Button(bx, bx + len(txt) - 1, by, action))
+            bx += len(txt) + 1
+
+        if self.modal:
+            self._draw_modal()
+        else:
+            if w >= 100:
+                help_text = self.tr("help_full")
+            elif w >= 78:
+                help_text = self.tr("help_mid")
+            else:
+                help_text = self.tr("help_short")
+            self._put(h - 3, 1, help_text, muted)
+        if self.msg and time.monotonic() - self.msg_at < 8:
+            attr = {"ok": accent, "err": err, "info": muted}.get(self.msg_kind, muted)
+            self._put(h - 2, 1, self.msg, attr)
+
+    def _draw_modal(self) -> None:
+        m = self.modal or {}
+        h, w = self.scr.getmaxyx()
+        if m.get("kind") == "input":
+            bw = min(w - 6, 100)
+            bh = 9
+            title = self.tr("modal_add_title")
+            hints = self.tr("modal_add_keys")
+        else:
+            bw = min(w - 6, 86)
+            bh = 7
+            title = self.tr("modal_confirm_title")
+            hints = self.tr("modal_confirm_keys")
+        x0 = max(1, (w - bw) // 2)
+        y0 = max(2, (h - bh) // 2)
+        attr = self._cp(CP_ACCENT)
+        box = "┌" + "─" * (bw - 2) + "┐"
+        self._put(y0, x0, box, attr)
+        for i in range(1, bh - 1):
+            self._put(y0 + i, x0, "│", attr)
+            self._put(y0 + i, x0 + bw - 1, "│", attr)
+        self._put(y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", attr)
+        self._put(y0, x0 + 2, f" {title} ", self._cp(CP_HEAD) | curses.A_BOLD)
+        if m.get("kind") == "input":
+            self._put(y0 + 2, x0 + 2, self.tr("modal_add_hint"), self._cp(CP_MUTED), bw - 4)
+            self._put(y0 + 3, x0 + 2, str(m.get("text") or ""), self._cp(CP_TEXT), bw - 4)
+            avail = max(1, bw - 4)
+            shown = self.input_text[-avail:] if len(self.input_text) > avail else self.input_text
+            self._put(y0 + 4, x0 + 2, shown, self._cp(CP_TEXT) | curses.A_BOLD, avail)
+            try:
+                self.scr.move(y0 + 4, x0 + 2 + min(len(shown), avail - 1))
+                curses.curs_set(1)
+            except curses.error:
+                pass
+        else:
+            self._put(y0 + 2, x0 + 2, str(m.get("text") or ""), self._cp(CP_WARN) | curses.A_BOLD, bw - 4)
+        self._put(y0 + bh - 2, x0 + 2, hints, self._cp(CP_MUTED), bw - 4)
+
+    # -- input handling
+
+    def _open_input(self) -> None:
+        self.modal = {"kind": "input", "text": self.tr("modal_add_label")}
+        self.input_text = ""
+        self.scr.timeout(200)
+
+    def _open_confirm(self, kind: str, text: str, profile: dict | None = None,
+                      payload: str | None = None) -> None:
+        self.modal = {"kind": "confirm", "action": kind, "text": text,
+                      "profile": profile, "payload": payload}
+
+    def _ask_disconnect(self) -> None:
+        text = self.tr("ask_disconnect_app") if self.app else self.tr("ask_disconnect")
+        self._open_confirm("disconnect", text)
+
+    def _ask_connect(self, p: dict) -> None:
+        self._open_confirm("connect",
+                           self.tr("ask_connect", name=profile_name(p), type=profile_type(p)),
+                           p)
+
+    def _ask_delete(self, p: dict) -> None:
+        key = "ask_delete_app" if self.app else "ask_delete"
+        self._open_confirm("delete", self.tr(key, name=profile_name(p),
+                                             type=profile_type(p)), p)
+
+    def _handle_modal_key(self, ch) -> None:
+        m = self.modal or {}
+        if m.get("kind") == "input":
+            if ch == "\x1b":
+                self.modal = None
+                self.input_text = ""
+            elif ch in ("\n", "\r"):
+                text = self.input_text.strip()
+                if text:
+                    if self.app:
+                        self._open_confirm("add", self.tr("ask_add_app"), payload=text)
+                    else:
+                        self._run_add(text)
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.input_text = self.input_text[:-1]
+            elif ch == "\x15":  # Ctrl+U
+                self.input_text = ""
+            elif ch == "\x17":  # Ctrl+W
+                self.input_text = re.sub(r"\S+\s*$", "", self.input_text)
+            elif isinstance(ch, str) and ch.isprintable() and len(ch) == 1:
+                if len(self.input_text) < 20000:
+                    self.input_text += ch
+            return
+
+        # confirm
+        if ch in ("y", "Y"):
+            action = m.get("action")
+            prof = m.get("profile")
+            payload = m.get("payload")
+            self.modal = None
+            if action == "disconnect":
+                self._run_action(self.tr("busy_disconnect"), "disconnect",
+                                 self.tr("msg_disconnected"))
+            elif action == "connect" and prof is not None:
+                self._run_action(self.tr("busy_connect", name=profile_name(prof)), "connect",
+                                 self.tr("msg_connected", name=profile_name(prof)), profile=prof)
+            elif action == "add" and payload:
+                self._run_add(str(payload), close_first=True)
+            elif action == "delete" and prof is not None:
+                running = self.state["connected"] and prof.get("id") == self.state["profile_id"]
+                if running:
+                    self._say(self.tr("msg_delete_running"), "err")
+                else:
+                    if app_pids():
+                        close_app()
+                    self._run_delete(prof)
+        elif ch in ("n", "N", "\x1b"):
+            self.modal = None
+
+    def _click(self, x: int, y: int) -> None:
+        for b in self.buttons:
+            if b.y == y and b.x1 <= x <= b.x2:
+                self._button_action(b.action)
+                return
+        # click a profile row
+        start = 4
+        footer = self.scr.getmaxyx()[0] - 5
+        if start <= y < footer:
+            idx = self.top + (y - start)
+            if 0 <= idx < len(self.profiles):
+                self.cursor = idx
+
+    def _button_action(self, action: str) -> None:
+        if self.busy:
+            return
+        if action == "quit":
+            raise SystemExit(0)
+        if action == "lang":
+            self._toggle_lang()
+            return
+        if action == "add":
+            self._open_input()
+            return
+        if action == "refresh":
+            self._reload()
+            self.ip = None
+            self.ip_at = 0.0
+            self._say(self.tr("msg_refreshed"))
+            return
+        p = self._selected()
+        if action == "connect":
+            if p is None:
+                self._say(self.tr("msg_no_profile"), "err")
+            elif self.state["connected"] and self.state["profile_id"] == p.get("id"):
+                self._ask_disconnect()
+            elif self.app:
+                self._ask_connect(p)
+            else:
+                self._run_action(self.tr("busy_connect", name=profile_name(p)), "connect",
+                                 self.tr("msg_connected", name=profile_name(p)), profile=p)
+        elif action == "disconnect":
+            if not self.state["connected"]:
+                self._say(self.tr("msg_vpn_off"))
+            else:
+                self._ask_disconnect()
+
+    def _handle_key(self, ch) -> None:
+        if self.busy:
+            if ch in ("q", "Q"):
+                self._say(self.tr("msg_busy"))
+            return
+        if ch in ("q", "Q"):
+            raise SystemExit(0)
+        if ch in ("l", "L"):
+            self._toggle_lang()
+            return
+        if ch in ("\x1b",):
+            return
+        if not self.profiles:
+            if ch in ("a", "A", "+"):
+                self._open_input()
+            return
+        if ch in (curses.KEY_UP, "k"):
+            self.cursor = (self.cursor - 1) % len(self.profiles)
+        elif ch in (curses.KEY_DOWN, "j"):
+            self.cursor = (self.cursor + 1) % len(self.profiles)
+        elif ch == curses.KEY_HOME or ch == "g":
+            self.cursor = 0
+        elif ch == curses.KEY_END or ch == "G":
+            self.cursor = len(self.profiles) - 1
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            self._button_action("connect")
+        elif ch in ("d", "D"):
+            self._button_action("disconnect")
+        elif ch in ("a", "A", "+"):
+            self._open_input()
+        elif ch in ("x", "X"):
+            p = self._selected()
+            if p is not None:
+                self._ask_delete(p)
+        elif ch in ("r", "R"):
+            self._button_action("refresh")
+        elif isinstance(ch, str) and ch.isdigit():
+            idx = int(ch) - 1
+            if 0 <= idx < len(self.profiles):
+                self.cursor = idx
+
+    # -- loop
+
+    def run(self) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.scr.timeout(200)
+        self.scr.keypad(True)
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+            curses.mouseinterval(200)
+        except curses.error:
+            pass
+        while True:
+            self._drain()
+            self._refresh()
+            if not self.modal and time.monotonic() - self.last_reload > 10:
+                self._reload()
+            self._draw()
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                self.busy_frame += 1
+                continue
+            if ch == curses.KEY_MOUSE:
+                try:
+                    _id, mx, my, _z, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if bstate & curses.BUTTON1_CLICKED:
+                    if self.modal:
+                        continue
+                    self._click(mx, my)
+                continue
+            if ch == curses.KEY_RESIZE:
+                continue
+            if self.modal:
+                self._handle_modal_key(ch)
+            else:
+                self._handle_key(ch)
+            if self.busy:
+                self.busy_frame += 1
+
+
+def tui(settings: dict) -> int:
+    def bootstrap(scr):
+        init_colors()
+        try:
+            UI(scr, settings).run()
+        except SystemExit:
+            pass
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+
+    curses.wrapper(bootstrap)
+    return 0
+
+
+# ------------------------------------------------------------------------ cli
+
+def cmd_list(profiles: list[dict]) -> int:
+    for i, p in enumerate(profiles, 1):
+        print(f"{i:2} {str(p.get('id')):<16} {profile_type(p):<10} "
+              f"{profile_name(p):<28} {profile_endpoint(p):<36} {latency_text(p):>7}")
+    return 0
+
+
+def cmd_status(settings: dict) -> int:
+    st = read_status(settings)
+    print(f"state:   {'CONNECTED' if st['connected'] else 'OFF'}")
+    if st["connected"]:
+        store = load_store()
+        p = find_profile(store, st["profile_id"] or "")
+        if p:
+            print(f"profile: {profile_name(p)} ({profile_type(p)}, {p.get('id')})")
+        print(f"core:    {st['engine']} pid {st['pid']}  mixed 127.0.0.1:{local_port(settings)}")
+        if st["rtt"] is not None:
+            print(f"rtt:     {st['rtt']} ms")
+        print(f"exit:    {exit_ip(settings) or '—'}")
+    return 0 if st["connected"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="wisteria",
+        description="wisteria-app terminal panel: connect, switch, add configs",
+    )
+    parser.add_argument("--version", "-v", action="version",
+                        version=f"wisteria {TUI_VERSION} (TUI, wisteria-app)")
+    parser.add_argument("--list", action="store_true", help="показать все профили")
+    parser.add_argument("--status", action="store_true", help="показать состояние VPN")
+    parser.add_argument("--connect", metavar="NAME|ID|N", help="подключить профиль")
+    parser.add_argument("--disconnect", action="store_true", help="выключить VPN")
+    parser.add_argument("--add", metavar="LINK", action="append",
+                        help="добавить ссылку/подписку ('-' читает stdin)")
+    parser.add_argument("--ensure", action="store_true",
+                        help="поднять активный профиль, если ядро упало (для watchdog)")
+    parser.add_argument("--kill-app", action="store_true",
+                        help="закрыть WisteriaDesktop перед действием")
+    args = parser.parse_args(argv)
+
+    if args.ensure:
+        return ensure_active()
+
+    try:
+        settings = load_settings()
+        store = load_store()
+        profiles = store.get("profiles") or []
+    except Exception as exc:
+        print(f"wisteria: {exc}", file=sys.stderr)
+        return 1
+
+    if args.list:
+        return cmd_list(profiles)
+    if args.status:
+        return cmd_status(settings)
+
+    if args.add:
+        rc = 0
+        for item in args.add:
+            text = sys.stdin.read() if item == "-" else item
+            try:
+                count, msg = add_text(text)
+                print(msg)
+                if not count and "уже есть" not in msg:
+                    rc = 1
+            except Exception as exc:
+                print(f"wisteria: {exc}", file=sys.stderr)
+                rc = 1
+        return rc
+
+    if args.connect:
+        try:
+            p = resolve_profile(args.connect, profiles)
+            if app_pids():
+                if args.kill_app:
+                    close_app()
+                else:
+                    print("wisteria: WisteriaDesktop запущен и может перезапустить своё ядро; "
+                          "закрой приложение или добавь --kill-app", file=sys.stderr)
+            pid = connect(p, settings)
+            print(f"подключено: {profile_name(p)} ({profile_type(p)}, {profile_endpoint(p)}), pid {pid}")
+            return 0
+        except Exception as exc:
+            print(f"wisteria: {exc}", file=sys.stderr)
+            return 1
+
+    if args.disconnect:
+        try:
+            if app_pids() and not args.kill_app:
+                print("wisteria: WisteriaDesktop запущен и может вернуть своё ядро "
+                      "(--kill-app, чтобы закрыть)", file=sys.stderr)
+            disconnect()
+            print("VPN выключен (доступ к ИИ и моделям пропадёт)")
+            return 0
+        except Exception as exc:
+            print(f"wisteria: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        return tui(settings)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print(f"wisteria: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

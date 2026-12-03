@@ -7,6 +7,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -41,9 +42,13 @@ func fetchIPOnce(client *http.Client) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("api.ipify.org: %s", resp.Status)
 	}
-	buf := make([]byte, 64)
-	n, _ := resp.Body.Read(buf)
-	ip := strings.TrimSpace(string(buf[:n]))
+	// Read the whole (tiny) body: a single Read can return a partial IP when
+	// the response is split across TCP segments.
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if rerr != nil {
+		return "", fmt.Errorf("чтение ответа: %w", rerr)
+	}
+	ip := strings.TrimSpace(string(body))
 	if ip == "" {
 		return "", fmt.Errorf("пустой ответ")
 	}
