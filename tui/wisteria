@@ -6,21 +6,25 @@ One command replaces the desktop GUI for everyday VPN use:
 
     wisteria
 
-  * lists every profile of the app's store (wisteria, vless, hysteria2,
-    vmess, ss, trojan, tuic) and connects them without WisteriaDesktop;
-  * adds profiles by share link (wisteria://, vless://, hy2://, vmess://,
-    ss://, trojan://, tuic://) or by subscription URL (http/https);
+  * lists the profiles of the app's store and connects them without
+    WisteriaDesktop; the node is Wisteria-only, so legacy vless/hysteria2/
+    tuic/vmess/ss/trojan entries can be pruned;
+  * adds profiles by wisteria:// share link (including multi-server bundles)
+    or by subscription URL (http/https);
+  * toggles TUN mode (sing-box helper on top of the core's SOCKS, the same
+    mechanism WisteriaDesktop uses);
   * disconnects and keeps the watchdog from raising the VPN again;
   * shows the active profile, exit IP, RTT and the core PID.
 
 The store and the runtime configs are the app's own files, so profiles added
-here appear in WisteriaDesktop and vice versa:
+here appear in WisteriaDesktop and vice versa (one shared folder):
 
     ~/.config/wisteria-desktop/profiles.json
+    ~/.config/wisteria-desktop/settings.json
     ~/.config/wisteria-desktop/runtime/profile-<id>.{toml,json}
 
-Close WisteriaDesktop while the TUI owns the core — the app supervises its
-session and would restart its own profile.
+`wisteria --paths` prints these paths. Close WisteriaDesktop while the TUI
+owns the core — the app supervises its session and would restart its profile.
 
 CLI:
     wisteria                     open the panel
@@ -29,6 +33,9 @@ CLI:
     wisteria --connect NAME|ID|N connect a profile
     wisteria --disconnect        stop the core (sets .vpn-disabled)
     wisteria --add LINK          add a share link or subscription URL
+    wisteria --tun on|off|status toggle TUN mode
+    wisteria --prune [--yes]     drop every non-Wisteria profile
+    wisteria --paths             show the shared desktop/TUI paths
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ import argparse
 import base64
 import curses
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -60,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "2.1.3"
+TUI_VERSION = "2.1.4-rc.1+tui.1"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -105,11 +113,12 @@ STRINGS = {
         "btn_quit": "Выход",
         "btn_on": "Вкл",
         "btn_off": "Выкл",
-        "help_full": " ↑↓ выбор · ⏎ подключить · a добавить · x удалить · d выкл · r обновить · q выход",
-        "help_mid": " ↑↓ выбор · ⏎ вкл · a добавить · x удалить · d выкл · q выход",
-        "help_short": " ↑↓ · ⏎ вкл · a добавить · d выкл · q выход",
+        "btn_tun": "TUN",
+        "help_full": " ↑↓ выбор · ⏎ подключить · a добавить · x удалить · d выкл · t TUN · r обновить · q выход",
+        "help_mid": " ↑↓ выбор · ⏎ вкл · a добавить · x удалить · d выкл · t TUN · q выход",
+        "help_short": " ↑↓ · ⏎ вкл · a добавить · d выкл · t TUN · q выход",
         "modal_add_title": "НОВЫЙ КОНФИГ — ВСТАВЬ ССЫЛКУ",
-        "modal_add_hint": "wisteria:// · vless:// · hy2:// · vmess:// · ss:// · trojan:// · tuic:// · http(s) подписка",
+        "modal_add_hint": "wisteria:// · wisteria://bundle · http(s) подписка",
         "modal_add_label": "Вставь одну ссылку или URL подписки:",
         "modal_add_keys": "Enter — добавить · Esc — отмена · Ctrl+U — очистить",
         "modal_confirm_title": "ПОДТВЕРЖДЕНИЕ",
@@ -132,6 +141,11 @@ STRINGS = {
         "msg_busy": "дождись завершения операции",
         "msg_delete_running": "сначала выключи VPN",
         "msg_lang": "язык: русский",
+        "msg_tun_on": "TUN включён — переподключи профиль",
+        "msg_tun_off": "TUN выключен — переподключи профиль",
+        "tun_on": "TUN вкл",
+        "tun_off": "TUN выкл",
+        "tun_pending": "TUN при подключении",
     },
     "en": {
         "too_small": "Terminal is too small (need ≥ 64x14)",
@@ -150,11 +164,12 @@ STRINGS = {
         "btn_quit": "Quit",
         "btn_on": "On",
         "btn_off": "Off",
-        "help_full": " ↑↓ select · ⏎ connect · a add · x delete · d off · r refresh · q quit",
-        "help_mid": " ↑↓ select · ⏎ connect · a add · x delete · d off · q quit",
-        "help_short": " ↑↓ · ⏎ connect · a add · d off · q quit",
+        "btn_tun": "TUN",
+        "help_full": " ↑↓ select · ⏎ connect · a add · x delete · d off · t TUN · r refresh · q quit",
+        "help_mid": " ↑↓ select · ⏎ connect · a add · x delete · d off · t TUN · q quit",
+        "help_short": " ↑↓ · ⏎ connect · a add · d off · t TUN · q quit",
         "modal_add_title": "NEW PROFILE — PASTE A LINK",
-        "modal_add_hint": "wisteria:// · vless:// · hy2:// · vmess:// · ss:// · trojan:// · tuic:// · http(s) subscription",
+        "modal_add_hint": "wisteria:// · wisteria://bundle · http(s) subscription",
         "modal_add_label": "Paste one link or subscription URL:",
         "modal_add_keys": "Enter — add · Esc — cancel · Ctrl+U — clear",
         "modal_confirm_title": "CONFIRM",
@@ -177,6 +192,11 @@ STRINGS = {
         "msg_busy": "wait for the current operation",
         "msg_delete_running": "turn VPN off first",
         "msg_lang": "language: English",
+        "msg_tun_on": "TUN enabled — reconnect the profile",
+        "msg_tun_off": "TUN disabled — reconnect the profile",
+        "tun_on": "TUN on",
+        "tun_off": "TUN off",
+        "tun_pending": "TUN on connect",
     },
 }
 
@@ -250,6 +270,33 @@ def load_settings() -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def save_settings(settings: dict) -> None:
+    """Write settings.json atomically, preserving the app's 0600 mode.
+
+    The desktop app watches this file; an in-place rewrite could be read
+    halfway through, so always replace it via a same-directory temp file.
+    """
+    CFG.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    try:
+        mode = stat.S_IMODE(SETTINGS.stat().st_mode)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(dir=str(CFG), prefix=".settings-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(settings, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, SETTINGS)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def new_id() -> str:
@@ -1670,6 +1717,13 @@ def stop_cores(timeout: float = 5.0) -> None:
         STATUS.unlink()
     except OSError:
         pass
+    # TUN helper configs are session-owned; a stale file must not be picked
+    # up by the next status probe or accidentally reused after a crash.
+    for path in RUNTIME.glob("tun-*.json"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def port_open(port: int, host: str = "127.0.0.1") -> bool:
@@ -1679,6 +1733,20 @@ def port_open(port: int, host: str = "127.0.0.1") -> bool:
             return sock.connect_ex((host, port)) == 0
     except OSError:
         return False
+
+
+def listener_pid(port: int) -> int | None:
+    """PID owning the TCP listener, if `ss` can tell us."""
+    ss = shutil.which("ss")
+    if not ss:
+        return None
+    try:
+        out = subprocess.run([ss, "-ltnp", f"sport = :{port}"],
+                             capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return None
+    match = re.search(r"pid=(\d+)", out)
+    return int(match.group(1)) if match else None
 
 
 def find_core(name: str, settings: dict) -> Path | None:
@@ -1723,6 +1791,273 @@ def write_config(path: Path, text: str) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+# TUN is a sing-box helper over the main core's SOCKS inbound, exactly like
+# WisteriaDesktop: the native core has no TUN of its own, and the helper can
+# carry cap_net_admin without granting the same capability to the whole app.
+TUN_IFACE = "wisteria0"
+
+
+def tun_interface_up() -> bool:
+    """True when the TUN adapter exists and IFF_UP is set."""
+    flags_path = Path("/sys/class/net") / TUN_IFACE / "flags"
+    try:
+        return bool(int(flags_path.read_text().strip(), 16) & 0x1)
+    except (OSError, ValueError):
+        pass
+    ip = shutil.which("ip")
+    if not ip:
+        return False
+    try:
+        out = subprocess.run([ip, "-o", "link", "show", TUN_IFACE],
+                             capture_output=True, text=True, timeout=2)
+    except Exception:
+        return False
+    return (out.returncode == 0 and f"{TUN_IFACE}:" in out.stdout
+            and "UP" in out.stdout)
+
+
+def tun_cap_error(singbox: Path) -> str | None:
+    """Empty when the helper can create TUN, otherwise a ready-to-run hint."""
+    if os.geteuid() == 0:
+        return None
+    try:
+        out = subprocess.run(["getcap", str(singbox)], capture_output=True,
+                            text=True, timeout=3).stdout.lower()
+        if "cap_net_admin" in out:
+            return None
+    except Exception:
+        pass
+    # getcap may be absent (minimal installs); read the file capability xattr
+    # directly. Bit 12 of the permitted set is CAP_NET_ADMIN.
+    try:
+        data = os.getxattr(singbox, "security.capability")
+        if len(data) >= 8 and int.from_bytes(data[4:8], "little") & (1 << 12):
+            return None
+    except (OSError, AttributeError):
+        pass
+    return ("TUN требует CAP_NET_ADMIN на бинаре sing-box:\n"
+            f"  sudo setcap cap_net_admin=+ep {singbox}\n"
+            "после этого TUN работает без запуска TUI от root")
+
+
+def resolve_server_ips(host: str) -> list[str]:
+    """Resolve a profile host (or accept an IP literal); IPv4 first."""
+    raw = (host or "").strip().strip("[]")
+    if not raw:
+        raise RuntimeError("TUN: у профиля пустой адрес сервера")
+    try:
+        return [str(ipaddress.ip_address(raw))]
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(raw, None, type=socket.SOCK_STREAM)
+    v4: list[str] = []
+    v6: list[str] = []
+    for info in infos:
+        ip = info[4][0]
+        try:
+            parsed = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        target = v4 if parsed.version == 4 else v6
+        if str(parsed) not in target:
+            target.append(str(parsed))
+    out = v4 + v6
+    if not out:
+        raise RuntimeError(f"TUN: не удалось разрешить адрес сервера {raw}")
+    return out
+
+
+def _cidr_list(ips: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in ips:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        cidr = f"{ip}/{32 if ip.version == 4 else 128}"
+        if cidr not in out:
+            out.append(cidr)
+    return out
+
+
+def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path) -> dict:
+    """Render the sing-box TUN helper config (1.12+ schema)."""
+    modern, new_dns = singbox_caps(str(singbox))
+    if not modern or not new_dns:
+        raise RuntimeError("TUN: нужен sing-box >= 1.12 (обнови ядро в настройках приложения)")
+    port = local_port(settings)
+    socks_host, socks_port = "127.0.0.1", port
+    tcp_only = profile_type(p) == VS
+    server_cidrs = _cidr_list(resolve_server_ips(str(p.get("host") or "")))
+
+    stack = str(settings.get("tun_stack") or "mixed")
+    if stack not in ("mixed", "gvisor", "system"):
+        stack = "mixed"
+    strict = bool(settings.get("tun_strict_route"))
+    bypass_lan = bool(settings.get("bypass_lan"))
+
+    inbound: dict = {
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": TUN_IFACE,
+        "address": ["172.19.0.1/30"],
+        "mtu": 9000,
+        "auto_route": True,
+        "strict_route": strict,
+        "stack": stack,
+    }
+    if server_cidrs:
+        inbound["route_exclude_address"] = server_cidrs
+
+    rules: list[dict] = [
+        {"action": "sniff"},
+        {"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"},
+        {"inbound": ["tun-in"], "port": 53, "action": "hijack-dns"},
+        {"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"},
+    ]
+    if server_cidrs:
+        rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
+    rules.append({"process_path": [str(core_path)], "outbound": "direct"})
+    if bypass_lan:
+        rules.append({"ip_is_private": True, "outbound": "direct"})
+    if tcp_only:
+        # The Wisteria core's SOCKS is TCP-only: reject UDP immediately so
+        # QUIC/HTTP3 falls back instead of stalling for ten seconds.
+        rules.append({"network": "udp", "action": "reject"})
+
+    proxy: dict = {
+        "type": "socks",
+        "tag": "proxy",
+        "server": socks_host,
+        "server_port": socks_port,
+    }
+    if tcp_only:
+        proxy["network"] = "tcp"
+
+    # DNS is hijacked inside the helper and resolved through the SOCKS
+    # upstream. A TCP-only upstream cannot use UDP/QUIC DNS transports.
+    dns_type, dns_host, dns_port = parse_dns_url(str(settings.get("remote_dns") or ""))
+    if dns_type == "local" or not dns_host:
+        # A local resolver cannot be forced through the tunnel; use the
+        # normal remote default instead of emitting an invalid server.
+        dns_type, dns_host, dns_port = "udp", "8.8.8.8", None
+    if tcp_only and dns_type in ("udp", "quic", "h3"):
+        dns_type = "tcp"
+    remote: dict = {"type": dns_type, "tag": "remote", "server": dns_host,
+                    "detour": "proxy"}
+    if dns_port:
+        remote["server_port"] = dns_port
+    if not _is_ip_literal(dns_host):
+        remote["domain_resolver"] = "local"
+
+    route: dict = {
+        "rules": rules,
+        "final": "proxy",
+        "auto_detect_interface": True,
+        "default_domain_resolver": "local",
+    }
+    return {
+        "log": {"level": str(settings.get("log_level") or "warn"), "timestamp": True},
+        "inbounds": [inbound],
+        "outbounds": [
+            proxy,
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": route,
+        "dns": {
+            "servers": [remote, {"type": "local", "tag": "local"}],
+            "final": "remote",
+        },
+    }
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def start_tun_helper(p: dict, settings: dict, core_path: Path,
+                     core_pid: int | None = None) -> None:
+    """Start sing-box TUN in front of the core's SOCKS and wait for it."""
+    singbox = singbox_binary(settings)
+    if singbox is None:
+        raise RuntimeError("TUN: нужен sing-box — положи бинарь в "
+                           "~/.config/wisteria-desktop/bin/")
+    hint = tun_cap_error(singbox)
+    if hint:
+        raise RuntimeError(hint)
+    # A previous session may still be tearing down its adapter; give it a
+    # moment instead of failing with "device busy" on a normal reconnect.
+    for _ in range(30):
+        if not tun_interface_up():
+            break
+        time.sleep(0.1)
+    if tun_interface_up():
+        raise RuntimeError(f"TUN: интерфейс {TUN_IFACE} уже существует — "
+                           "закрой WisteriaDesktop или другой VPN-клиент")
+
+    conf = tun_config(p, settings, singbox, core_path)
+    conf_path = RUNTIME / f"tun-{p['id']}.json"
+    write_config(conf_path, json.dumps(conf, ensure_ascii=False, indent=2) + "\n")
+    log_path = RUNTIME / "wisteria-tui-tun.log"
+    try:
+        if log_path.stat().st_size > 5_000_000:
+            log_path.write_bytes(b"")
+    except OSError:
+        pass
+
+    # The shell is a watchdog: sing-box dies with the main core, even when
+    # the TUI itself exits after `--connect` (the helper must not outlive
+    # its upstream and black-hole the machine).
+    script = ('"$WST_TUN_BIN" run -c "$WST_TUN_CFG" >>"$WST_TUN_LOG" 2>&1 & h=$!; '
+              'while kill -0 "$WST_CORE_PID" 2>/dev/null; do sleep 1; done; '
+              'kill "$h" 2>/dev/null; wait "$h" 2>/dev/null')
+    env = os.environ.copy()
+    env.update({
+        "WST_TUN_BIN": str(singbox),
+        "WST_TUN_CFG": str(conf_path),
+        "WST_TUN_LOG": str(log_path),
+        "WST_CORE_PID": str(core_pid if core_pid else core_pid_of_profile(p)),
+    })
+    try:
+        subprocess.Popen(["/bin/sh", "-c", script], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True, env=env)
+    except Exception as exc:
+        raise RuntimeError(f"TUN: не удалось запустить sing-box: {exc}")
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if tun_interface_up():
+            return
+        time.sleep(0.25)
+    tail = ""
+    try:
+        tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-6:])
+    except Exception:
+        pass
+    raise RuntimeError(f"TUN: {TUN_IFACE} не появился за 15 с"
+                       + (f"\n{tail}" if tail else f" (лог {log_path})"))
+
+
+def core_pid_of_profile(p: dict) -> int:
+    """PID of the main core whose --config points at this profile."""
+    want = f"profile-{p.get('id')}."
+    for pid, _profile_id, _engine in managed_cores():
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for arg in args:
+            text = arg.decode("utf-8", "replace")
+            if want in Path(text).name:
+                return pid
+    raise RuntimeError("TUN: не найден PID основного ядра")
 
 
 def start_core(p: dict, settings: dict) -> int:
@@ -1780,7 +2115,36 @@ def start_core(p: dict, settings: dict) -> int:
             except OSError:
                 pass
             time.sleep(0.2)
-    return proc.pid
+    # The user's watchdog can win the bind race during a reconnect. Keep the
+    # core that actually owns the SOCKS port, kill the redundant one, and
+    # never leave two cores fighting over the same profile.
+    serving_pid = proc.pid
+    serving = listener_pid(port)
+    if serving and serving != proc.pid:
+        managed = {cpid: cprof for cpid, cprof, _engine in managed_cores()}
+        if managed.get(serving) == p.get("id"):
+            _signal_core(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                _signal_core(proc.pid, signal.SIGKILL)
+            serving_pid = serving
+        else:
+            stop_cores()
+            raise RuntimeError(f"порт {port} занят чужим процессом pid {serving}")
+    for cpid, cprof, _engine in managed_cores():
+        if cpid != serving_pid and cprof == p.get("id"):
+            _signal_core(cpid, signal.SIGTERM)
+    if settings.get("tun_enabled"):
+        try:
+            start_tun_helper(p, settings, core, serving_pid)
+        except Exception:
+            # A failed TUN helper is fatal for the session: leaving the core
+            # up would make the UI claim "connected" while system traffic
+            # still uses the normal route.
+            stop_cores()
+            raise
+    return serving_pid
 
 
 def set_active(store: dict, pid: str) -> None:
@@ -1825,9 +2189,13 @@ def read_status(settings: dict) -> dict:
         cores = managed_cores()
     except Exception:
         cores = []
-    running_id = cores[0][1] if cores else None
-    pid = cores[0][0] if cores else None
-    engine = cores[0][2] if cores else None
+    # A TUN helper is a second sing-box process with a runtime config, but
+    # its profile id is empty. It must not be mistaken for the main core, or
+    # a dead core would still look "connected" while the adapter is up.
+    primary = next((c for c in cores if c[1]), None)
+    running_id = primary[1] if primary else None
+    pid = primary[0] if primary else None
+    engine = primary[2] if primary else None
     rtt = None
     if running_id:
         try:
@@ -1848,11 +2216,12 @@ def read_status(settings: dict) -> dict:
         except Exception:
             pass
     return {
-        "connected": bool(cores),
+        "connected": bool(primary),
         "profile_id": running_id,
         "pid": pid,
         "engine": engine,
         "rtt": rtt,
+        "tun": tun_interface_up(),
     }
 
 
@@ -1877,17 +2246,25 @@ def ensure_active() -> int:
     if p is None:
         return 0
     cores = managed_cores()
-    if cores:
-        running_id = cores[0][1]
+    primary = next((c for c in cores if c[1]), None)
+    if primary:
+        running_id = primary[1]
         if running_id == p.get("id") and port_open(local_port(settings)):
-            if profile_type(p) != VS:
-                return 0
-            try:
-                if time.time() - STATUS.stat().st_mtime <= 20:
+            tun_ok = not settings.get("tun_enabled") or tun_interface_up()
+            if tun_ok:
+                if profile_type(p) != VS:
                     return 0
-            except OSError:
-                pass
-        print(f"wisteria: active profile {profile_name(p)} changed or core is dead — restarting", file=sys.stderr)
+                try:
+                    if time.time() - STATUS.stat().st_mtime <= 20:
+                        return 0
+                except OSError:
+                    pass
+            else:
+                print("wisteria: TUN requested but the interface is down — restarting",
+                      file=sys.stderr)
+        else:
+            print(f"wisteria: active profile {profile_name(p)} changed or core is dead — restarting",
+                  file=sys.stderr)
     try:
         connect(p, settings)
         return 0
@@ -1964,7 +2341,8 @@ class UI:
         self.cursor = 0
         self.top = 0
         self.active: str | None = None
-        self.state: dict = {"connected": False, "profile_id": None, "pid": None, "rtt": None}
+        self.state: dict = {"connected": False, "profile_id": None, "pid": None,
+                            "rtt": None, "tun": False}
         self.ip: str | None = None
         self.ip_busy = False
         self.ip_at = 0.0
@@ -2045,6 +2423,35 @@ class UI:
         self.lang = "en" if self.lang == "ru" else "ru"
         save_lang(self.lang)
         self._say(self.tr("msg_lang"))
+
+    def _toggle_tun(self) -> None:
+        if self.busy:
+            self._say(self.tr("msg_busy"))
+            return
+        settings = load_settings()
+        enabled = not bool(settings.get("tun_enabled"))
+        if enabled:
+            singbox = singbox_binary(settings)
+            if singbox is None:
+                self._say("TUN: нужен sing-box в ~/.config/wisteria-desktop/bin/", "err")
+                return
+            hint = tun_cap_error(singbox)
+            if hint:
+                self._say(hint, "err")
+                return
+        settings["tun_enabled"] = enabled
+        try:
+            save_settings(settings)
+        except Exception as exc:
+            self._say(f"settings.json: {exc}", "err")
+            return
+        self.settings = settings
+        if self.state["connected"]:
+            self._say(self.tr("msg_tun_on" if enabled else "msg_tun_off"))
+        else:
+            self._say(self.tr("tun_on" if enabled else "tun_off"),
+                      "ok" if enabled else "info")
+        self._refresh()
 
     def _selected(self) -> dict | None:
         if self.profiles and 0 <= self.cursor < len(self.profiles):
@@ -2199,14 +2606,18 @@ class UI:
             if prof:
                 bits.append(profile_name(prof))
                 bits.append(profile_type(prof))
+            bits.append(self.tr("tun_on") if st.get("tun") else self.tr("tun_off"))
             bits.append(f"exit {self.ip or '…'}")
             if st["rtt"]:
                 bits.append(f"rtt {st['rtt']} ms")
-            if st["pid"] and w >= 80:
+            if st["pid"] and w >= 100:
                 bits.append(f"pid {st['pid']}")
             self._put(1, x, " · ".join(bits), muted)
         else:
-            self._put(1, x, self.tr("vpn_off"), muted)
+            tun_state = self.tr("tun_on") if st.get("tun") else (
+                self.tr("tun_pending") if self.settings.get("tun_enabled")
+                else self.tr("tun_off"))
+            self._put(1, x, f"{self.tr('vpn_off')} · {tun_state}", muted)
 
         num_w = max(2, len(str(max(1, count))))
         header = (f"  {self.tr('col_num'):>{num_w}}   {self.tr('col_name'):<{name_w}} "
@@ -2253,6 +2664,7 @@ class UI:
             specs = [
                 (self.tr("btn_connect"), "connect"),
                 (self.tr("btn_disconnect"), "disconnect"),
+                (self.tr("btn_tun"), "tun"),
                 (self.tr("btn_add"), "add"),
                 (self.tr("btn_refresh"), "refresh"),
                 (self.tr("btn_quit"), "quit"),
@@ -2261,6 +2673,7 @@ class UI:
             specs = [
                 (self.tr("btn_on"), "connect"),
                 (self.tr("btn_off"), "disconnect"),
+                (self.tr("btn_tun"), "tun"),
                 (self.tr("btn_add"), "add"),
                 (self.tr("btn_refresh"), "refresh"),
                 (self.tr("btn_quit"), "quit"),
@@ -2268,8 +2681,15 @@ class UI:
         specs.append((self.lang.upper(), "lang"))
         bx = 1
         for label, action in specs:
-            txt = f"[ {label} ]"
-            attr = warn if action == "disconnect" else (muted if action == "lang" else accent)
+            txt = f"[{label}]" if action in ("tun", "lang") else f"[ {label} ]"
+            if action == "disconnect":
+                attr = warn
+            elif action == "lang":
+                attr = muted
+            elif action == "tun":
+                attr = accent if (st.get("tun") or self.settings.get("tun_enabled")) else muted
+            else:
+                attr = accent
             self._put(by, bx, txt, attr)
             self.buttons.append(Button(bx, bx + len(txt) - 1, by, action))
             bx += len(txt) + 1
@@ -2447,6 +2867,8 @@ class UI:
                 self._say(self.tr("msg_vpn_off"))
             else:
                 self._ask_disconnect()
+        elif action == "tun":
+            self._toggle_tun()
 
     def _handle_key(self, ch) -> None:
         if self.busy:
@@ -2457,6 +2879,9 @@ class UI:
             raise SystemExit(0)
         if ch in ("l", "L"):
             self._toggle_lang()
+            return
+        if ch in ("t", "T"):
+            self._toggle_tun()
             return
         if ch in ("\x1b",):
             return
@@ -2576,6 +3001,108 @@ def cmd_status(settings: dict) -> int:
     return 0 if st["connected"] else 1
 
 
+def cmd_paths() -> int:
+    """Show the one folder the desktop app and this TUI both use."""
+    print(f"store:    {PROFILES} {'ok' if PROFILES.exists() else 'НЕТ'}")
+    print(f"settings: {SETTINGS} {'ok' if SETTINGS.exists() else 'НЕТ'}")
+    print(f"runtime:  {RUNTIME} {'ok' if RUNTIME.exists() else 'НЕТ'}")
+    print(f"bin:      {BIN_DIR} {'ok' if BIN_DIR.exists() else 'НЕТ'}")
+    print(f"tui:      {TUI_SETTINGS} (язык TUI)")
+    print("WisteriaDesktop и TUI читают/пишут одну папку — отдельной базы у CLI нет")
+    return 0
+
+
+def cmd_tun(settings: dict, action: str) -> int:
+    enabled = bool(settings.get("tun_enabled"))
+    singbox = singbox_binary(settings)
+    hint = tun_cap_error(singbox) if singbox else "sing-box не найден"
+    if action == "status":
+        print(f"tun:      {'on' if enabled else 'off'} (settings.json)")
+        print(f"iface:    {TUN_IFACE} {'up' if tun_interface_up() else 'down'}")
+        if singbox:
+            print(f"sing-box: {singbox} ({'cap_net_admin ok' if not hint else 'нет cap_net_admin'})")
+        else:
+            print("sing-box: не найден (TUN недоступен)")
+        return 0
+    if action == "on":
+        if singbox is None:
+            print("wisteria: TUN: нужен sing-box — положи бинарь в "
+                  f"{BIN_DIR}/", file=sys.stderr)
+            return 1
+        if hint:
+            print(f"wisteria: {hint}", file=sys.stderr)
+            return 1
+    settings["tun_enabled"] = action == "on"
+    try:
+        save_settings(settings)
+    except Exception as exc:
+        print(f"wisteria: settings.json: {exc}", file=sys.stderr)
+        return 1
+    print(f"TUN {'включён' if action == 'on' else 'выключен'} в настройках")
+    if read_status(settings)["connected"]:
+        print("текущее ядро работает со старым режимом — переподключи профиль "
+              "(--connect NAME|ID|N)")
+    return 0
+
+
+def cmd_prune(settings: dict, assume_yes: bool) -> int:
+    store = load_store()
+    profiles = list(store.get("profiles") or [])
+    removed = [p for p in profiles if profile_type(p) != VS]
+    if not removed:
+        print(f"нечего чистить: все {len(profiles)} профилей — Wisteria")
+        return 0
+
+    print(f"Будут удалены {len(removed)} профилей (останутся только Wisteria):",
+          flush=True)
+    for p in removed:
+        print(f"  - {profile_name(p)} · {profile_type(p)} · {profile_endpoint(p)}",
+              flush=True)
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            print("wisteria: нет TTY для подтверждения — добавь --yes", file=sys.stderr)
+            return 1
+        try:
+            answer = input("Удалить? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes", "д", "да"):
+            print("отменено")
+            return 1
+
+    removed_ids = {str(p.get("id")) for p in removed}
+    running_ids = {str(pid) for _pid, pid, _engine in managed_cores() if pid}
+    if removed_ids & running_ids:
+        stop_cores()
+        print("ядро удаляемого профиля остановлено")
+    keep = [p for p in profiles if profile_type(p) == VS]
+    store["profiles"] = keep
+    active = str(store.get("active") or "")
+    if active in removed_ids:
+        store["active"] = str(keep[0].get("id") or "") if keep else ""
+    save_store(store)
+
+    for p in removed:
+        pid = str(p.get("id") or "")
+        if not pid:
+            continue
+        for suffix in (".toml", ".json"):
+            try:
+                (RUNTIME / f"profile-{pid}{suffix}").unlink()
+            except OSError:
+                pass
+        try:
+            (CFG / f"serverkey-{pid}.cache").unlink()
+        except OSError:
+            pass
+        try:
+            (RUNTIME / f"tun-{pid}.json").unlink()
+        except OSError:
+            pass
+    print(f"удалено: {len(removed)}; осталось Wisteria: {len(keep)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="wisteria",
@@ -2593,10 +3120,26 @@ def main(argv: list[str] | None = None) -> int:
                         help="поднять активный профиль, если ядро упало (для watchdog)")
     parser.add_argument("--kill-app", action="store_true",
                         help="закрыть WisteriaDesktop перед действием")
+    parser.add_argument("--tun", choices=("on", "off", "status"), metavar="on|off|status",
+                        help="TUN-режим: включить/выключить/показать")
+    parser.add_argument("--prune", action="store_true",
+                        help="удалить из общего профиля всё, кроме Wisteria")
+    parser.add_argument("--yes", "-y", action="store_true",
+                        help="не спрашивать подтверждение для --prune")
+    parser.add_argument("--paths", action="store_true",
+                        help="показать общие пути desktop/TUI")
     args = parser.parse_args(argv)
 
     if args.ensure:
         return ensure_active()
+    if args.paths:
+        return cmd_paths()
+    if args.tun:
+        try:
+            return cmd_tun(load_settings(), args.tun)
+        except Exception as exc:
+            print(f"wisteria: {exc}", file=sys.stderr)
+            return 1
 
     try:
         settings = load_settings()
@@ -2610,6 +3153,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_list(profiles)
     if args.status:
         return cmd_status(settings)
+    if args.prune:
+        return cmd_prune(settings, args.yes)
 
     if args.add:
         rc = 0
