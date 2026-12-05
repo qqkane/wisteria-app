@@ -22,7 +22,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "2.1.3"
+const appVersion = "2.1.4-rc.1"
 
 type App struct {
 	ctx      context.Context
