@@ -83,6 +83,10 @@ const I18N = {
     "set.wistDirect": "Свои подсети напрямую",
     "set.wistDirectNote": "CIDR, по одному в строке; домены на Android не поддерживаются",
     "set.wistPresetNote": "по умолчанию для профилей без своего пресета",
+    "set.quietHealth": "Тихий health",
+    "set.quietHealthNote": "не слать health-пинги, пока идёт приём; экспериментально",
+    "set.intlsShaping": "Дробление старта потока",
+    "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS, экспериментально",
     "sec.split": "Split-tunnel по приложениям",
     "set.splitMode": "Режим",
     "set.splitOff": "Весь трафик в туннель",
@@ -239,6 +243,10 @@ const I18N = {
     "set.wistDirect": "Custom direct routes",
     "set.wistDirectNote": "CIDRs, one per line; domains are not supported on Android",
     "set.wistPresetNote": "default for profiles without their own preset",
+    "set.quietHealth": "Quiet health",
+    "set.quietHealthNote": "no health pings while receiving; experimental",
+    "set.intlsShaping": "Stream-start shaping",
+    "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only, experimental",
     "sec.split": "Per-app split tunnel",
     "set.splitMode": "Mode",
     "set.splitOff": "All traffic through the tunnel",
@@ -1055,6 +1063,10 @@ function renderSettings() {
           <option value="balance">balance</option>
           <option value="stealth">stealth</option>
         </select>
+        <label>${esc(t("set.quietHealth"))}<span class="set-note">${esc(t("set.quietHealthNote"))}</span></label>
+        <label class="switch"><input id="s-quiethealth" type="checkbox"/><span class="slider"></span></label>
+        <label>${esc(t("set.intlsShaping"))}<span class="set-note">${esc(t("set.intlsShapingNote"))}</span></label>
+        <label class="switch"><input id="s-intlsshaping" type="checkbox"/><span class="slider"></span></label>
       </div>
     </div>
     <div class="settings-section">
@@ -1696,6 +1708,8 @@ async function fillSettingsForm(s) {
   setc("s-bypassru", !s.no_bypass_ru); // checkbox states the feature, the flag states the opt-out
   setv("s-wistcidrs", s.wisteria_direct_cidrs || "");
   setv("s-wist-preset", s.wisteria_preset || "stealth");
+  setc("s-quiethealth", s.quiet_health);
+  setc("s-intlsshaping", s.intls_shaping);
   setv("s-splitmode", S.splitMode);
   renderSplitList();
   setv("s-remotedns", s.remote_dns || "");
@@ -1762,6 +1776,8 @@ async function saveSettings(opts) {
     // Settings → Routing (global fallback). Omitting it from this payload
     // reset the global choice to the default on every save.
     wisteria_preset: g("s-wist-preset") ? $("s-wist-preset").value : (cur.wisteria_preset || "stealth"),
+    quiet_health: g("s-quiethealth") ? $("s-quiethealth").checked : cur.quiet_health,
+    intls_shaping: g("s-intlsshaping") ? $("s-intlsshaping").checked : cur.intls_shaping,
     split_mode: S.splitMode,
     split_apps: S.splitApps,
     remote_dns: g("s-remotedns") ? $("s-remotedns").value.trim() : cur.remote_dns,

@@ -68,6 +68,9 @@ func TestServiceE2EWisteria(t *testing.T) {
 		"[server]",
 		`listen = "127.0.0.1:` + strconv.Itoa(srvPort) + `"`,
 		`transport = "tcp"`,
+		// The e2e client dials a loopback echo server through the tunnel:
+		// the stage-1 core denies private destinations by default.
+		`deny_private = false`,
 		"",
 		"[crypto]",
 		`pattern = "auto"`,
@@ -280,6 +283,8 @@ func TestServiceE2EWisteriaTLS(t *testing.T) {
 		"[server]",
 		`listen = "127.0.0.1:` + strconv.Itoa(srvPort) + `"`,
 		`transport = "tls"`,
+		// Loopback echo through the tunnel — see TestServiceE2EWisteria.
+		`deny_private = false`,
 		// TOML literal strings (single quotes) + forward slashes: on the
 		// Windows runner t.TempDir() is "C:\Users\..." — inside a basic
 		// string "\U" is an invalid escape and the server config would

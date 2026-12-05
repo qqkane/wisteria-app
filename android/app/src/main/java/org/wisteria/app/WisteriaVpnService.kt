@@ -648,6 +648,8 @@ class WisteriaVpnService : VpnService() {
             .put("name", profile.optString("name"))
             .put("preset", presetOf(profile, settings))
             .put("servers", TlsTransport.engineServers(profile))
+            .put("quietHealth", settings.optBoolean("quiet_health"))
+            .put("intlsShaping", settings.optBoolean("intls_shaping"))
         profile.optJSONObject("fields")?.let { fields ->
             fields.optString("min_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("min_pad", it) }
             fields.optString("max_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("max_pad", it) }
