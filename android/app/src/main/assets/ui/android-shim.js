@@ -129,16 +129,31 @@
   };
 
   let userCanceledAt = 0;
+  let userDisconnectedAt = 0;
+
+  window.__wisteriaMarkDisconnected = function () {
+    userDisconnectedAt = Date.now();
+  };
+
+  window.__wisteriaShouldIgnoreState = function (st) {
+    if (!st || !st.state) return false;
+    if (st.state === "connecting" && userCanceledAt && (Date.now() - userCanceledAt) < 2500) return true;
+    if (st.state === "connected" && userDisconnectedAt && (Date.now() - userDisconnectedAt) < 2500) return true;
+    return false;
+  };
 
   // The Kotlin side evaluates this for every pushed event.
   window.__wisteriaEmit = function (event, payloadJson) {
     let data = null;
     try { data = payloadJson == null ? null : JSON.parse(payloadJson); } catch (e) { /* null */ }
-    if (event === "state" && data && data.state === "connecting" && userCanceledAt && (Date.now() - userCanceledAt) < 2500) {
-      return;
-    }
-    if (event === "state" && data && data.state !== "connecting") {
-      userCanceledAt = 0;
+    if (event === "state" && data) {
+      if (window.__wisteriaShouldIgnoreState(data)) return;
+      if (data.state === "disconnected") {
+        userCanceledAt = 0;
+        userDisconnectedAt = 0;
+      } else if (data.state !== "connecting") {
+        userCanceledAt = 0;
+      }
     }
     (handlers[event] || []).forEach((cb) => {
       try { cb(data); } catch (e) { console.error(e); }
@@ -251,16 +266,20 @@
       userCanceledAt = Date.now();
       call("Disconnect").catch(() => {});
       // Instant feedback: do not wait for the service's state event (the
-      // user saw a dead button when that round-trip stalled). The next
-      // state event re-syncs the real picture anyway. "Connect" is the
-      // button label in both dictionaries by design.
-      delete btn.dataset.abCancel;
-      btn.classList.remove("ab-cancel");
-      btn.disabled = false;
-      const txt = btn.querySelector(".connect-text");
-      if (txt) {
-        delete txt.dataset.abCancel;
-        txt.textContent = "Connect";
+      // user saw a dead button when that round-trip stalled). Reset SPA state
+      // as well so the 5s GetState grace window and __wisteriaSyncBtn cannot
+      // flip the button back to connecting/Cancel.
+      if (typeof window.__wisteriaCancel === "function") {
+        window.__wisteriaCancel();
+      } else {
+        delete btn.dataset.abCancel;
+        btn.classList.remove("ab-cancel");
+        btn.disabled = false;
+        const txt = btn.querySelector(".connect-text");
+        if (txt) {
+          delete txt.dataset.abCancel;
+          txt.textContent = "Connect";
+        }
       }
     }
   }, true);

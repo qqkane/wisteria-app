@@ -29,6 +29,10 @@ func (a *App) RestartAsAdmin() error {
 	if err != nil {
 		return err
 	}
+	paramsPtr, err := syscall.UTF16PtrFromString(fmt.Sprintf("--wait-pid=%d", os.Getpid()))
+	if err != nil {
+		return err
+	}
 	// lpDirectory: the elevated instance must start in the app directory —
 	// it is where bin/ and the portable layout live, and an inherited
 	// working directory (e.g. System32 for an elevated launch) made core
@@ -37,15 +41,20 @@ func (a *App) RestartAsAdmin() error {
 	if err != nil {
 		return err
 	}
+	a.quitting.Store(true)
+	if a.svc != nil {
+		a.svc.Stop()
+	}
 	ret, _, callErr := shell32.NewProc("ShellExecuteW").Call(
 		0,
 		uintptr(unsafe.Pointer(verb)),
 		uintptr(unsafe.Pointer(exePtr)),
-		0,
+		uintptr(unsafe.Pointer(paramsPtr)),
 		uintptr(unsafe.Pointer(dirPtr)),
 		1, // SW_SHOWNORMAL
 	)
 	if ret <= 32 {
+		a.quitting.Store(false)
 		return fmt.Errorf("перезапуск отменён: %v", callErr)
 	}
 	a.logf("перезапуск от администратора...")

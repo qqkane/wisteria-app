@@ -1490,7 +1490,10 @@ function wireContent() {
       if (S.state.state === "connected") {
         S.extIP = ""; S.extIPErr = ""; // new session, new exit IP
         buzz(12);
-        api().Disconnect();
+        S.connectingAt = 0;
+        if (window.__wisteriaMarkDisconnected) window.__wisteriaMarkDisconnected();
+        renderState({ ...S.state, state: "disconnected", error: "" });
+        api().Disconnect().catch(() => {});
       } else {
         if (!S.selected) { openModal(); return; }
         S.extIP = ""; S.extIPErr = ""; // a previous session's IP must not stick
@@ -1973,6 +1976,7 @@ setInterval(async () => {
     // 5 s grace window after the tap (cleared by connected/error).
     if (st && S.state.state === "connecting" && st.state === "disconnected" && !st.error &&
         (Date.now() - S.connectingAt) < 5000) return;
+    if (window.__wisteriaShouldIgnoreState && window.__wisteriaShouldIgnoreState(st)) return;
     if (st && st.state && st.state !== S.state.state) renderState(st);
     // The exit-IP check runs on the bridge's own thread and reports through
     // the "extip" event; if that event gets lost on the webview bridge, the
@@ -2009,6 +2013,13 @@ function renderState(st) {
   // connected reveal lap (during which the button also carries .connecting
   // + disabled and must NOT become a clickable «Отмена» → Disconnect).
   window.__wisteriaState = S.state.state;
+  window.__wisteriaCancel = () => {
+    S.connectingAt = 0;
+    S.busy = false;
+    S.extIP = "";
+    S.extIPErr = "";
+    renderState({ ...S.state, state: "disconnected", error: "" });
+  };
   // A real outcome (or a failure) ends the optimistic-connecting grace
   // window used by the 3 s poll.
   if (st && (st.state === "connected" || st.error)) S.connectingAt = 0;

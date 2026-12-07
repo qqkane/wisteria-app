@@ -48,7 +48,7 @@ class AndroidStore(private val context: Context) {
                "confirm_exit":false,"check_ext_ip":true,"auto_ping_sec":0,
                "no_update_check":false,"listen_all":false,"bypass_lan":false,
                "no_bypass_ru":false,"wisteria_direct_cidrs":"",
-               "wisteria_preset":"stealth","quiet_health":false,"intls_shaping":false,
+               "wisteria_preset":"stealth","quiet_health":false,"intls_shaping":true,
                "split_mode":"off","split_apps":[],
                "remote_dns":"","log_level":"warn","mem_limit_mb":0,"mp_core":"",
                "core_ss":"sing-box","core_vmess":"sing-box","core_vless":"sing-box",

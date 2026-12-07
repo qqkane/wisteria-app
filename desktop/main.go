@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"time"
 
 	"github.com/qqkane/wisteria-app/desktop/internal/core"
 	"github.com/wailsapp/wails/v2"
@@ -35,6 +36,9 @@ func main() {
 		case "--version", "-v", "version":
 			fmt.Printf("Wisteria Desktop %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 			return
+		}
+		if pid := parseWaitPID(os.Args[1:]); pid > 0 {
+			waitForPID(pid, 5*time.Second)
 		}
 	}
 	core.SetAppIcon(appIconPNG)

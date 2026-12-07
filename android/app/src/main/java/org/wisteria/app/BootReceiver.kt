@@ -20,12 +20,17 @@ class BootReceiver : BroadcastReceiver() {
         // explicit pick and wins over whatever was active last; an empty
         // value keeps the old activeId() behaviour.
         val auto = store.settings().optString("auto_connect").trim()
-        val id = if (auto.isNotEmpty() && store.profile(auto) != null) auto else store.activeId()
+        val id = if (auto.isNotEmpty() && (auto == AndroidStore.AUTO_PROFILE_ID || store.profile(auto) != null)) {
+            auto
+        } else {
+            store.activeId()
+        }
         if (id.isEmpty()) return
-        // Any profile type: the service itself branches to the wisteria
-        // engine or the embedded sing-box. (Used to be wisteria-only, which
-        // silently ignored vless/ss/… profiles with autostart enabled.)
-        store.profile(id) ?: return
+        if (id == AndroidStore.AUTO_PROFILE_ID) {
+            if (store.listProfiles().length() == 0) return
+        } else {
+            store.profile(id) ?: return
+        }
         if (auto.isNotEmpty() && auto != id) {
             EngineHub.appLog("автозапуск: профиль «$auto» из настроек не найден — беру активный")
         }

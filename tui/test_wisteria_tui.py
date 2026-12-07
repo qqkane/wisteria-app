@@ -326,5 +326,161 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
         self.assertFalse(wmod._resolvectl_has_default_route("  Default Route: no\n"))
 
 
+class _FakeScr:
+    def __init__(self, h: int = 36, w: int = 130):
+        self.h = h
+        self.w = w
+        self.calls: list[tuple[int, int, str]] = []
+
+    def getmaxyx(self):
+        return (self.h, self.w)
+
+    def erase(self):
+        self.calls.clear()
+
+    def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0):
+        self.calls.append((y, x, text[:n]))
+
+    def addstr(self, y: int, x: int, text: str, attr: int = 0):
+        self.calls.append((y, x, text))
+
+
+class TestWisteriaTUINavigation(unittest.TestCase):
+    def _make_app(self, h: int = 36, w: int = 130):
+        scr = _FakeScr(h, w)
+        app = wmod.UI.__new__(wmod.UI)
+        app.scr = scr
+        app.profiles = [
+            {"id": "p1", "type": "wisteria", "name": "Alpha", "host": "1.1.1.1", "port": 443},
+            {"id": "p2", "type": "wisteria", "name": "Beta", "host": "2.2.2.2", "port": 443},
+        ]
+        app.subs = []
+        app.active = "p1"
+        app.settings = {"language": "en", "wisteria_preset": "stealth", "intls_shaping": True}
+        app.lang = "en"
+        app.cursor = 0
+        app.top = 0
+        app.busy = False
+        app.msg = ""
+        app.msg_kind = "info"
+        app.msg_at = 0.0
+        app.modal = None
+        app.buttons = []
+        app.tab_buttons = []
+        app.ip = None
+        app.ip_at = 0.0
+        app.state = {"connected": False, "profile_id": "", "profile_name": "", "tun": False}
+        app.app = False
+        app.last_state = 0.0
+        app.last_appcheck = 0.0
+        app.last_reload = 0.0
+        app.last_diag = 0.0
+        app.last_click_at = 0.0
+        app.last_click_idx = -1
+        app.focus = "list"
+        app.right_tab = "overview"
+        app.action_cursor = 0
+        app.narrow_show_right = False
+        app.search_mode = False
+        app.search_query = ""
+        app.log_source = "core"
+        app.log_follow = True
+        app.log_scroll = 0
+        app.set_cursor = 0
+        app.diag_cache = {}
+        app.log_lines_cache = []
+        app.health_cache = None
+        app.pool_servers = []
+        app.has_colors = False
+        app._cp = lambda _idx: 0
+        return app, scr
+
+    def test_version_is_3_0_0(self):
+        self.assertEqual(wmod.TUI_VERSION, "3.0.0")
+
+    def test_tab_and_shift_tab_3_zone_cycling(self):
+        app, scr = self._make_app(36, 130)
+        self.assertEqual(app.focus, "list")
+        app._handle_key("\t")
+        self.assertEqual(app.focus, "right")
+        app._handle_key("\t")
+        self.assertEqual(app.focus, "actions")
+        app._handle_key("\t")
+        self.assertEqual(app.focus, "list")
+
+        app._handle_key(curses.KEY_BTAB)
+        self.assertEqual(app.focus, "actions")
+        app._handle_key(curses.KEY_BTAB)
+        self.assertEqual(app.focus, "right")
+        app._handle_key(curses.KEY_BTAB)
+        self.assertEqual(app.focus, "list")
+
+        # Narrow mode toggles narrow_show_right only when focus == "right"
+        scr.w = 80
+        app._handle_key("\t")
+        self.assertEqual(app.focus, "right")
+        self.assertTrue(app.narrow_show_right)
+        app._handle_key("\t")
+        self.assertEqual(app.focus, "actions")
+        self.assertFalse(app.narrow_show_right)
+
+    def test_right_pane_arrows_switch_tabs(self):
+        app, _ = self._make_app()
+        app.focus = "right"
+        self.assertEqual(app.right_tab, "overview")
+        app._handle_key(curses.KEY_RIGHT)
+        self.assertEqual(app.right_tab, "diag")
+        app._handle_key(curses.KEY_RIGHT)
+        self.assertEqual(app.right_tab, "logs")
+        app._handle_key(curses.KEY_RIGHT)
+        self.assertEqual(app.right_tab, "settings")
+        # Even from settings, Right/Left switch tabs
+        app._handle_key(curses.KEY_RIGHT)
+        self.assertEqual(app.right_tab, "overview")
+        app._handle_key(curses.KEY_LEFT)
+        self.assertEqual(app.right_tab, "settings")
+
+    def test_profile_down_enters_actions_and_executes_button(self):
+        app, _ = self._make_app(36, 130)
+        called = []
+        app._button_action = lambda act: called.append(act)
+
+        self.assertEqual(app.cursor, 0)
+        app._handle_key(curses.KEY_DOWN)
+        self.assertEqual(app.cursor, 1)
+        self.assertEqual(app.focus, "list")
+
+        # Down from last profile enters bottom action bar
+        app._handle_key(curses.KEY_DOWN)
+        self.assertEqual(app.focus, "actions")
+
+        # Move right twice -> "tun", press Enter -> triggers "tun"
+        app._handle_key(curses.KEY_RIGHT)
+        app._handle_key(curses.KEY_RIGHT)
+        app._handle_key("\n")
+        self.assertEqual(called, ["tun"])
+
+        # Up returns to last profile in list
+        app._handle_key(curses.KEY_UP)
+        self.assertEqual(app.focus, "list")
+        self.assertEqual(app.cursor, 1)
+
+    def test_footer_buttons_wide_and_narrow(self):
+        app, scr = self._make_app(36, 130)
+        app._draw_footer(36, 130)
+        rendered_wide = " ".join(t for _, _, t in scr.calls)
+        self.assertIn("[↵ Connect]", rendered_wide)
+        self.assertIn("[d Off]", rendered_wide)
+        self.assertIn("[t TUN]", rendered_wide)
+        self.assertIn("Tab zone", rendered_wide)
+
+        scr.erase()
+        app._draw_footer(20, 68)
+        rendered_narrow = " ".join(t for _, _, t in scr.calls)
+        self.assertIn("[↵ On]", rendered_narrow)
+        for _y, x, t in scr.calls:
+            self.assertLessEqual(x + len(t), 68)
+
+
 if __name__ == "__main__":
     unittest.main()

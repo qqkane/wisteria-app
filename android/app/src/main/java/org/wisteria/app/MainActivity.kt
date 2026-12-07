@@ -121,7 +121,9 @@ class MainActivity : AppCompatActivity() {
                 pushSafeInsetJs()
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                if (request.url.scheme == "file") return false
+                val scheme = request.url.scheme?.lowercase()
+                if (scheme == "file") return false
+                if (scheme != "http" && scheme != "https") return true
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, request.url))
                 } catch (_: Exception) {

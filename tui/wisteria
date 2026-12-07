@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "2.1.4+tui.1"
+TUI_VERSION = "3.0.0"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -138,20 +138,20 @@ STRINGS = {
         "col_addr": "АДРЕС",
         "col_ping": "ПИНГ",
         "empty": "пусто — добавь конфиг по ссылке: a",
-        "btn_connect": "Подключить",
-        "btn_disconnect": "Отключить",
-        "btn_add": "+ Конфиг",
-        "btn_refresh": "Обновить",
-        "btn_ping": "Пинг",
-        "btn_logs": "Логи",
-        "btn_settings": "Настройки",
-        "btn_quit": "Выход",
-        "btn_on": "Вкл",
-        "btn_off": "Выкл",
-        "btn_tun": "TUN",
-        "help_full": " ↑↓ выбор · ⏎ вкл · Tab панель · / поиск · p/P пинг · v пресет · t TUN · i/w/o/s вкладки · ? справка · q выход",
-        "help_mid": " ↑↓ · ⏎ вкл · Tab панель · / поиск · p пинг · t TUN · o логи · s настройки · q выход",
-        "help_short": " ↑↓ · ⏎ вкл · a доб · d выкл · t TUN · s настр · q выход",
+        "btn_connect": "↵ Подключить",
+        "btn_disconnect": "d Откл",
+        "btn_add": "a +Конфиг",
+        "btn_refresh": "r Обнов",
+        "btn_ping": "p Пинг",
+        "btn_logs": "o Логи",
+        "btn_settings": "s Настр",
+        "btn_quit": "q Выход",
+        "btn_on": "↵ Вкл",
+        "btn_off": "d Выкл",
+        "btn_tun": "t TUN",
+        "help_full": " Tab зона · ←→ вкладки/кнопки · ↑↓ выбор · ⏎ ок · / поиск · v пресет · ? справка",
+        "help_mid": " Tab зона · ←→ вкладки/кнопки · ↑↓ выбор · ⏎ ок · / поиск · ? справка",
+        "help_short": " Tab зона · ←→ · ↑↓ · ⏎ ок · ? справка",
         "tab_overview": "Обзор",
         "tab_diag": "Диагностика",
         "tab_logs": "Логи",
@@ -206,20 +206,20 @@ STRINGS = {
         "col_addr": "ADDRESS",
         "col_ping": "PING",
         "empty": "empty — add a profile by link: a",
-        "btn_connect": "Connect",
-        "btn_disconnect": "Disconnect",
-        "btn_add": "+ Profile",
-        "btn_refresh": "Refresh",
-        "btn_ping": "Ping",
-        "btn_logs": "Logs",
-        "btn_settings": "Settings",
-        "btn_quit": "Quit",
-        "btn_on": "On",
-        "btn_off": "Off",
-        "btn_tun": "TUN",
-        "help_full": " ↑↓ select · ⏎ connect · Tab pane · / search · p/P ping · v preset · t TUN · i/w/o/s views · ? help · q quit",
-        "help_mid": " ↑↓ · ⏎ connect · Tab pane · / search · p ping · t TUN · o logs · s settings · q quit",
-        "help_short": " ↑↓ · ⏎ connect · a add · d off · t TUN · s set · q quit",
+        "btn_connect": "↵ Connect",
+        "btn_disconnect": "d Off",
+        "btn_add": "a +Add",
+        "btn_refresh": "r Sync",
+        "btn_ping": "p Ping",
+        "btn_logs": "o Logs",
+        "btn_settings": "s Set",
+        "btn_quit": "q Quit",
+        "btn_on": "↵ On",
+        "btn_off": "d Off",
+        "btn_tun": "t TUN",
+        "help_full": " Tab zone · ←→ tabs/buttons · ↑↓ select · ⏎ ok · / search · v preset · ? help",
+        "help_mid": " Tab zone · ←→ tabs/buttons · ↑↓ select · ⏎ ok · / search · ? help",
+        "help_short": " Tab zone · ←→ · ↑↓ · ⏎ ok · ? help",
         "tab_overview": "Overview",
         "tab_diag": "Diagnostics",
         "tab_logs": "Logs",
@@ -333,9 +333,12 @@ def save_store(store: dict) -> None:
 def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        out = data if isinstance(data, dict) else {}
     except Exception:
-        return {}
+        out = {}
+    if "intls_shaping" not in out:
+        out["intls_shaping"] = True
+    return out
 
 
 def save_settings(settings: dict) -> None:
@@ -1388,6 +1391,8 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
         w(f"tls_fingerprint = {qstr(tls_fp)}")
     if copts.get("intls_shaping"):
         w("intls_shaping = true")
+    elif tls:
+        w("intls_shaping = false")
     w("")
     w("[server]")
     w(f"endpoint  = {qstr(ep)}")
@@ -2203,7 +2208,7 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
         raise RuntimeError("TUN: нужен sing-box >= 1.12 (обнови ядро в настройках приложения)")
     port = local_port(settings)
     socks_host, socks_port = "127.0.0.1", port
-    tcp_only = profile_type(p) == VS
+    tcp_only = False
     server_cidrs = _cidr_list(resolve_profile_server_ips(p))
     direct_d, direct_c = parse_route_list(settings.get("route_direct") or "")
     block_d, block_c = parse_route_list(settings.get("route_block") or "")
@@ -2404,11 +2409,11 @@ def start_core(p: dict, settings: dict) -> int:
         core = wisteria_binary(settings)
         cfg_path = RUNTIME / f"profile-{p['id']}.toml"
         bypass = not bool(settings.get("no_bypass_ru"))
-        preset = str(settings.get("wisteria_preset") or "balance")
+        preset = str(settings.get("wisteria_preset") or "stealth")
         client_opts = {
             "quiet_health": bool(settings.get("quiet_health")),
             "tls_fingerprint": str(settings.get("tls_fingerprint") or ""),
-            "intls_shaping": bool(settings.get("intls_shaping")),
+            "intls_shaping": bool(settings.get("intls_shaping", True)),
         }
         text = wisteria_toml(p, f"{listen_host(settings)}:{port}", bypass, preset, client_opts=client_opts)
         write_config(cfg_path, text)
@@ -2841,8 +2846,9 @@ class UI:
         self.last_click_idx = -1
 
         # OwerStudio-inspired multi-pane state
-        self.focus = "list"          # "list" | "right"
+        self.focus = "list"          # "list" | "right" | "actions"
         self.right_tab = "overview"  # "overview" | "diag" | "logs" | "settings"
+        self.action_cursor = 0
         self.narrow_show_right = False
         self.search_mode = False
         self.search_query = ""
@@ -3333,7 +3339,8 @@ class UI:
         st = self.state
         focused = self.focus == "list"
         head_attr = self._cp(CP_SOFT_VIOLET if focused else CP_MUTED) | curses.A_BOLD
-        title = f" PROFILES ({count}/{len(self.profiles)})"
+        marker = "▸ " if focused else "  "
+        title = f"{marker}PROFILES ({count}/{len(self.profiles)})"
         if self.search_mode or self.search_query:
             sdisp = f"/{self.search_query}{'▏' if self.search_mode else ''}"
             self._put(top, left, title, head_attr)
@@ -3579,7 +3586,7 @@ class UI:
         items = self._settings_items()
         muted = self._cp(CP_MUTED)
         soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
-        hint = " ↑↓ select · ⏎/Space toggle/edit · ←→ cycle (Tab focuses)"
+        hint = " ↑↓ select · ⏎/Space toggle/edit · ←→ switch tabs"
         self._put(top, left, hint, muted, width - 1)
         y = top + 2
         focused = self.focus == "right"
@@ -3599,6 +3606,31 @@ class UI:
                 self._put(y, left + 1 + label_w + 3, cut_text(val, 18), v_attr, 18)
             y += 1
 
+    def _action_specs(self, w: int) -> list[tuple[str, str]]:
+        return [
+            (self.tr("btn_connect") if w >= 112 else self.tr("btn_on"), "connect"),
+            (self.tr("btn_disconnect") if w >= 112 else self.tr("btn_off"), "disconnect"),
+            (self.tr("btn_tun"), "tun"),
+            (self.tr("btn_ping"), "ping"),
+            (self.tr("btn_add"), "add"),
+            (self.tr("btn_logs"), "logs"),
+            (self.tr("btn_settings"), "settings"),
+            (self.tr("btn_refresh"), "refresh"),
+            (self.tr("btn_quit"), "quit"),
+            (f"l {self.lang.upper()}", "lang"),
+        ]
+
+    def _visible_action_specs(self, w: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        bx = 1
+        for label, action in self._action_specs(w):
+            txt = f"[{label}]"
+            if bx + len(txt) >= w - 1:
+                break
+            out.append((txt, action))
+            bx += len(txt) + 1
+        return out
+
     def _draw_footer(self, h: int, w: int) -> None:
         self.buttons = []
         st = self.state
@@ -3607,32 +3639,24 @@ class UI:
         warn = self._cp(CP_WARN) | curses.A_BOLD
         muted = self._cp(CP_MUTED)
         soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
-        specs = [
-            (self.tr("btn_connect") if w >= 92 else self.tr("btn_on"), "connect"),
-            (self.tr("btn_disconnect") if w >= 92 else self.tr("btn_off"), "disconnect"),
-            (self.tr("btn_tun"), "tun"),
-            (self.tr("btn_ping"), "ping"),
-            (self.tr("btn_add"), "add"),
-            (self.tr("btn_logs"), "logs"),
-            (self.tr("btn_settings"), "settings"),
-            (self.tr("btn_refresh"), "refresh"),
-            (self.tr("btn_quit"), "quit"),
-            (self.lang.upper(), "lang"),
-        ]
+        specs = self._visible_action_specs(w)
+        if specs:
+            self.action_cursor %= len(specs)
         bx = 1
-        for label, action in specs:
-            txt = f"[{label}]" if action in ("tun", "lang") else f"[ {label} ]"
-            if bx + len(txt) >= w - 1:
-                break
-            attr = accent
-            if action == "disconnect":
-                attr = warn
-            elif action == "lang":
-                attr = muted
-            elif action == "tun":
-                attr = self._cp(CP_TUN_BADGE) | curses.A_BOLD if (st.get("tun") or self.settings.get("tun_enabled")) else muted
-            elif action in ("logs", "settings"):
-                attr = soft
+        for idx, (txt, action) in enumerate(specs):
+            focused_btn = self.focus == "actions" and idx == self.action_cursor
+            if focused_btn:
+                attr = self._cp(CP_SELECTED) | curses.A_BOLD
+            else:
+                attr = accent
+                if action == "disconnect":
+                    attr = warn
+                elif action == "lang":
+                    attr = muted
+                elif action == "tun":
+                    attr = self._cp(CP_TUN_BADGE) | curses.A_BOLD if (st.get("tun") or self.settings.get("tun_enabled")) else muted
+                elif action in ("logs", "settings"):
+                    attr = soft
             self._put(by, bx, txt, attr)
             self.buttons.append(Button(bx, bx + len(txt) - 1, by, action))
             bx += len(txt) + 1
@@ -3695,9 +3719,10 @@ class UI:
         kind = m.get("kind")
         if kind == "help":
             lines = [
-                "↑↓ / j k      выбрать профиль или настройку",
-                "Enter / ⏎     подключить / переключить",
-                "Tab           переключить фокус (список ↔ правая панель)",
+                "Tab / S-Tab   переключить зону (профили ↔ вкладки ↔ кнопки)",
+                "← / →         переключать вкладки или кнопки внизу",
+                "↑ / ↓         выбор профиля / настройки / переход к кнопкам",
+                "Enter / Space подключить / выполнить кнопку / переключить",
                 "/             поиск профиля (Esc — сбросить фильтр)",
                 "p / P         TCP-пинг выбранного / всех профилей",
                 "v             сменить пресет (fast / balance / stealth)",
@@ -3706,9 +3731,10 @@ class UI:
                 "c / f / C     источник лога · auto-follow · очистить лог",
                 "a / x / r / l добавить · удалить · обновить · язык · q выход",
             ] if self.lang == "ru" else [
-                "↑↓ / j k      move selection",
-                "Enter / ⏎     connect / toggle setting",
-                "Tab           switch focus (profiles <-> right pane)",
+                "Tab / S-Tab   cycle zone (profiles <-> tabs <-> actions)",
+                "← / →         switch right-pane tabs or bottom buttons",
+                "↑ / ↓         move selection / enter bottom actions",
+                "Enter / Space connect / run focused action / toggle setting",
                 "/             filter profiles (Esc clears)",
                 "p / P         TCP ping selected / all profiles",
                 "v             cycle preset (fast / balance / stealth)",
@@ -3937,6 +3963,14 @@ class UI:
         elif action == "tun":
             self._toggle_tun()
 
+    def _cycle_focus(self, step: int) -> None:
+        zones = ("list", "right", "actions")
+        cur = zones.index(self.focus) if self.focus in zones else 0
+        nxt = zones[(cur + step) % len(zones)]
+        self.focus = nxt
+        if self.scr.getmaxyx()[1] < 104:
+            self.narrow_show_right = (nxt == "right")
+
     def _handle_key(self, ch) -> None:
         if self.search_mode:
             if ch == "\x1b":
@@ -3966,11 +4000,10 @@ class UI:
             self.modal = {"kind": "help"}
             return
         if ch == "\t":
-            if self.scr.getmaxyx()[1] >= 104:
-                self.focus = "right" if self.focus == "list" else "list"
-            else:
-                self.narrow_show_right = not self.narrow_show_right
-                self.focus = "right" if self.narrow_show_right else "list"
+            self._cycle_focus(1)
+            return
+        if ch == curses.KEY_BTAB:
+            self._cycle_focus(-1)
             return
         if ch == "\x1b":
             if self.narrow_show_right:
@@ -4053,16 +4086,22 @@ class UI:
             return
 
         if self.focus == "right":
+            if ch == curses.KEY_LEFT:
+                idx = (RIGHT_TABS.index(self.right_tab) - 1) % len(RIGHT_TABS)
+                self._switch_right_tab(RIGHT_TABS[idx], focus_right=True)
+                return
+            if ch == curses.KEY_RIGHT:
+                idx = (RIGHT_TABS.index(self.right_tab) + 1) % len(RIGHT_TABS)
+                self._switch_right_tab(RIGHT_TABS[idx], focus_right=True)
+                return
             if self.right_tab == "settings":
                 n_items = len(self._settings_items())
                 if ch in (curses.KEY_UP, "k"):
                     self.set_cursor = (self.set_cursor - 1) % n_items
                 elif ch in (curses.KEY_DOWN, "j"):
                     self.set_cursor = (self.set_cursor + 1) % n_items
-                elif ch in ("\n", "\r", curses.KEY_ENTER, " ", curses.KEY_RIGHT):
+                elif ch in ("\n", "\r", curses.KEY_ENTER, " "):
                     self._activate_setting(1)
-                elif ch == curses.KEY_LEFT:
-                    self._activate_setting(-1)
                 return
             if self.right_tab == "logs":
                 step = 10 if ch in (curses.KEY_NPAGE, curses.KEY_PPAGE) else 1
@@ -4077,14 +4116,42 @@ class UI:
                 elif ch == "G" or ch == curses.KEY_END:
                     self.log_follow = True
                 return
+            return
+
+        if self.focus == "actions":
+            w = self.scr.getmaxyx()[1]
+            specs = self._visible_action_specs(w)
+            n_act = len(specs)
+            if ch in (curses.KEY_UP, "k"):
+                self.focus = "list"
+                vis = self._filtered_profiles()
+                if vis:
+                    self.cursor = len(vis) - 1
+                return
+            if n_act == 0:
+                return
+            if ch in (curses.KEY_LEFT, "h"):
+                self.action_cursor = (self.action_cursor - 1) % n_act
+            elif ch == curses.KEY_RIGHT:
+                self.action_cursor = (self.action_cursor + 1) % n_act
+            elif ch in ("\n", "\r", curses.KEY_ENTER, " "):
+                self.action_cursor %= n_act
+                self._button_action(specs[self.action_cursor][1])
+            return
 
         vis = self._filtered_profiles()
         if not vis:
+            if ch in (curses.KEY_DOWN, "j"):
+                self.focus = "actions"
             return
         if ch in (curses.KEY_UP, "k"):
-            self.cursor = (self.cursor - 1) % len(vis)
+            if self.cursor > 0:
+                self.cursor -= 1
         elif ch in (curses.KEY_DOWN, "j"):
-            self.cursor = (self.cursor + 1) % len(vis)
+            if self.cursor >= len(vis) - 1:
+                self.focus = "actions"
+            else:
+                self.cursor += 1
         elif ch == curses.KEY_HOME or ch == "g":
             self.cursor = 0
         elif ch == curses.KEY_END or ch == "G":

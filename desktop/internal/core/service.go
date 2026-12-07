@@ -416,6 +416,7 @@ func NewService(dirs Dirs, ring *LogRing, notify func()) *Service {
 		ring:             ring,
 		notify:           notify,
 		st:               Status{State: StateDisconnected},
+		settings:         Settings{IntlsShaping: true},
 		readinessTimeout: 20 * time.Second,
 		probeInterval:    2 * time.Second,
 		probeFailures:    2,
@@ -430,13 +431,14 @@ func (s *Service) LoadSettings() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	path := filepath.Join(s.dirs.Data, "settings.json")
+	s.settings = Settings{IntlsShaping: true}
 	data, err := os.ReadFile(path)
 	if err == nil {
 		if err := jsonUnmarshal(data, &s.settings); err != nil {
 			// Same discipline as profiles.json (store.go): a corrupt file
 			// must not be silently overwritten by the next save — set it
 			// aside so the user can see why every setting reset.
-			s.settings = Settings{}
+			s.settings = Settings{IntlsShaping: true}
 			backup := path + ".corrupt"
 			_ = os.Remove(backup)
 			if rerr := os.Rename(path, backup); rerr == nil {
@@ -1327,7 +1329,7 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 		SocksAddr:       socksAddr,
 		ServerIPs:       ips,
 		CoreProcessPath: resolveExecPath(sess.cmd.Path),
-		UpstreamTCPOnly: sess.profile.Type == TWisteria,
+		UpstreamTCPOnly: false,
 		BypassLAN:       set.BypassLAN,
 		DirectDomains:   directD,
 		DirectCIDRs:     directC,

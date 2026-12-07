@@ -277,10 +277,14 @@ class WisteriaBridge(activity: MainActivity) {
 
     private fun disconnect() {
         VpnConsentHolder.pendingId = null
-        context.startService(
-            Intent(context, WisteriaVpnService::class.java)
-                .setAction(WisteriaVpnService.ACTION_DISCONNECT)
-        )
+        if (!running()) return
+        val intent = Intent(context, WisteriaVpnService::class.java)
+            .setAction(WisteriaVpnService.ACTION_DISCONNECT)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
     }
 
     fun onVpnConsentGranted(profileId: String) {
@@ -621,7 +625,21 @@ class WisteriaBridge(activity: MainActivity) {
             if (servers.length() == 0) continue
             val (host, port) = splitEndpoint(servers.getJSONObject(0).optString("endpoint")) ?: continue
             val ep = "$host:$port"
-            if (keptActiveEndpoint != null && keptActiveEndpoint == ep) continue
+            if (keptActiveEndpoint != null && keptActiveEndpoint == ep) {
+                store.profile(activeId)?.let { activeProf ->
+                    activeProf.put("name", entry.optString("name").ifEmpty { host })
+                    activeProf.put("servers", servers)
+                    val fields = extractWisteriaFields(entry, presetByEndpoint[ep])
+                    if (fields.length() > 0) activeProf.put("fields", fields)
+                    else activeProf.remove("fields")
+                    activeProf.remove("transport")
+                    activeProf.remove("tls_sni")
+                    activeProf.remove("tls_insecure")
+                    TlsTransport.applyPrimaryTls(activeProf, servers)
+                    store.updateProfile(activeProf)
+                }
+                continue
+            }
             val rawKey = entry.optString("key").trim()
             val savedPriv = keyByEndpoint[ep].orEmpty()
             val isInvite = rawKey.isEmpty()

@@ -168,6 +168,8 @@ func WisteriaTOMLWithClient(p Profile, socksListen, cachePath string, bypassRU b
 	}
 	if opts.IntlsShaping {
 		w("intls_shaping = true")
+	} else if tls {
+		w("intls_shaping = false")
 	}
 	w("")
 	// The loader requires the legacy [server] endpoint even when the pool is

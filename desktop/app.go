@@ -22,7 +22,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "2.1.4"
+const appVersion = "3.0.0"
 
 type App struct {
 	ctx      context.Context
@@ -1126,7 +1126,7 @@ func (a *App) RestartApp() error {
 		}
 		target = exe
 	}
-	cmd := exec.Command(target)
+	cmd := exec.Command(target, fmt.Sprintf("--wait-pid=%d", os.Getpid()))
 	cmd.Dir = filepath.Dir(target)
 	// Stop the old session BEFORE the new process boots: it used to start
 	// while this instance still held the SOCKS port and the core, so the
@@ -1141,10 +1141,7 @@ func (a *App) RestartApp() error {
 		return err
 	}
 	a.logf("перезапуск после обновления...")
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		runtime.Quit(a.ctx)
-	}()
+	runtime.Quit(a.ctx)
 	return nil
 }
 

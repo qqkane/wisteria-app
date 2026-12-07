@@ -27,6 +27,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 /**
@@ -123,6 +124,8 @@ class WisteriaVpnService : VpnService() {
     @Volatile
     private var lastActiveNetHandle: Long? = null
     @Volatile
+    private var lastLinkSignature: String? = null
+    @Volatile
     private var lastNetAvailable: Boolean = true
     @Volatile
     private var netSwitchFuture: ScheduledFuture<*>? = null
@@ -142,8 +145,7 @@ class WisteriaVpnService : VpnService() {
     @Volatile
     private var sessionStartEpoch = 0L
 
-    @Volatile
-    private var cancelEpoch = 0L
+    private val cancelEpoch = AtomicLong(0L)
 
     private val watchdogExec = Executors.newSingleThreadScheduledExecutor()
     private var watchdogFuture: ScheduledFuture<*>? = null
@@ -231,14 +233,14 @@ class WisteriaVpnService : VpnService() {
         if (!reconnectQueued.compareAndSet(false, true)) return
         val delay = backoffSecs[min(reconnectStep, backoffSecs.size - 1)]
         reconnectStep++
-        val epoch = cancelEpoch
+        val epoch = cancelEpoch.get()
         val failedId = EngineHub.profileId
         EngineHub.appLog("автопереподключение через ${delay}с (попытка $reconnectStep)")
         watchdogExec.schedule({
             if (userStopped) { reconnectQueued.set(false); return@schedule }
             executor.execute {
                 if (userStopped) { reconnectQueued.set(false); return@execute }
-                if (cancelEpoch != epoch) { reconnectQueued.set(false); return@execute }
+                if (cancelEpoch.get() != epoch) { reconnectQueued.set(false); return@execute }
                 val wasAuto = EngineHub.autoProfile
                 teardown()
                 if (wasAuto) {
@@ -409,18 +411,23 @@ class WisteriaVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_DISCONNECT -> Thread({
+            ACTION_DISCONNECT -> {
+                // Ensure FGS contract is satisfied synchronously if started via
+                // startForegroundService(), and bump cancelEpoch immediately
+                // before spawning teardown so an in-flight connect() sees it.
                 tryStartForeground("disconnected")
                 userStopped = true
                 EngineHub.autoProfile = false
                 autoTriedIds.clear()
-                cancelEpoch++
+                cancelEpoch.incrementAndGet()
                 stopWatchdog()
-                teardown()
-                stopSelf()
-            }, "wisteria-disconnect").start()
+                Thread({
+                    teardown()
+                    stopSelf()
+                }, "wisteria-disconnect").start()
+            }
             ACTION_RECONNECT -> {
-                val epoch = cancelEpoch
+                val epoch = cancelEpoch.get()
                 tryStartForeground(currentStatusWord())
                 executor.execute {
                     if (userStopped) {
@@ -433,7 +440,7 @@ class WisteriaVpnService : VpnService() {
             }
             else -> {
                 val id = intent?.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-                val epoch = cancelEpoch
+                val epoch = cancelEpoch.get()
                 val fgsRequired = intent != null
                 executor.execute { connect(id, epoch, fgsRequired) }
             }
@@ -443,7 +450,7 @@ class WisteriaVpnService : VpnService() {
 
     override fun onRevoke() {
         userStopped = true
-        cancelEpoch++
+        cancelEpoch.incrementAndGet()
         stopWatchdog()
         executor.execute {
             teardown()
@@ -518,7 +525,7 @@ class WisteriaVpnService : VpnService() {
         }
         try {
             if (switchFrom != null) {
-                if (cancelEpoch != myCancelEpoch) return
+                if (cancelEpoch.get() != myCancelEpoch) return
                 EngineHub.appLog("переключение профиля — перезапуск сессии")
                 teardown(pushState = true, keepForeground = true)
                 myEpoch = synchronized(stateLock) { teardownEpoch }
@@ -532,10 +539,10 @@ class WisteriaVpnService : VpnService() {
                     return
                 }
 
-            if (cancelEpoch != myCancelEpoch) return
+            if (cancelEpoch.get() != myCancelEpoch) return
 
             synchronized(engineLock) {
-                if (cancelEpoch != myCancelEpoch) return
+                if (cancelEpoch.get() != myCancelEpoch) return
 
                 userStopped = false
                 sessionStartEpoch = System.currentTimeMillis() / 1000
@@ -609,6 +616,7 @@ class WisteriaVpnService : VpnService() {
                 .addDnsServer(tunDns())
                 .setMtu(TUN_MTU)
                 .setSession(profile.optString("name").ifEmpty { "Wisteria" })
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
             applySplitApps(b)
             if (useExclusions) {
                 for (prefix in exclusions) {
@@ -665,8 +673,12 @@ class WisteriaVpnService : VpnService() {
         EngineHub.pushEvent("state", statusJson("connecting", attempt = 1))
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val hasNet = cm?.let { physicalNetworks(it).isNotEmpty() } ?: true
+            val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
+            val hasNet = nets.isNotEmpty()
             lastNetAvailable = hasNet
+            if (nets.isNotEmpty()) {
+                runCatching { setUnderlyingNetworks(nets.toTypedArray()) }
+            }
             Mobile.setNetworkAvailable(hasNet)
             Mobile.start(cfg.toString(), fd.fd.toLong(), callback)
             registerWisteriaNetworkMonitor()
@@ -827,26 +839,34 @@ class WisteriaVpnService : VpnService() {
         boxNetCallback = null
     }
 
+    private fun linkSignature(cm: ConnectivityManager, net: Network): String {
+        val lp = try { cm.getLinkProperties(net) } catch (_: Throwable) { null } ?: return ""
+        val ifName = lp.interfaceName.orEmpty()
+        val addrs = lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
+        val routes = lp.routes.map { "${it.destination}->${it.gateway?.hostAddress.orEmpty()}" }.sorted().joinToString(",")
+        val dns = lp.dnsServers.mapNotNull { it.hostAddress }.sorted().joinToString(",")
+        return "$ifName|$addrs|$routes|$dns"
+    }
+
     /**
      * Physical-network watchdog for the native wisteria engine. Watches
      * availability, capability validation (captive-portal / Wi-Fi without
-     * internet while 4G LTE is up) and interface changes:
+     * internet while 4G LTE is up) and interface/IP changes:
+     *  - updates VpnService.setUnderlyingNetworks so system/apps see the real
+     *    backing network capabilities;
      *  - when all physical networks disappear, pauses Go's dial loop via
      *    Mobile.setNetworkAvailable(false);
-     *  - when a better/different physical network appears while connecting,
-     *    calls Mobile.kickRetry() so Go probes the new interface immediately
-     *    without tearing down the TUN device;
-     *  - when an already-connected session's underlying network switches,
-     *    rebuilds the session after a 600 ms debounce.
+     *  - when a better/different physical network or LinkProperties change
+     *    appears while connecting, calls Mobile.kickRetry();
+     *  - when an already-connected session's underlying network or IP/route
+     *    switches, rebuilds the session after a 600 ms debounce.
      */
     private fun registerWisteriaNetworkMonitor() {
         unregisterWisteriaNetworkMonitor()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        lastActiveNetHandle = try {
-            physicalNetwork(cm)?.networkHandle
-        } catch (_: Throwable) {
-            null
-        }
+        val initialNet = try { physicalNetwork(cm) } catch (_: Throwable) { null }
+        lastActiveNetHandle = initialNet?.networkHandle
+        lastLinkSignature = initialNet?.let { linkSignature(cm, it) }
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = onNetworkChanged()
             override fun onLost(network: Network) = onNetworkChanged()
@@ -861,6 +881,9 @@ class WisteriaVpnService : VpnService() {
                     emptyList()
                 }
                 val hasNet = nets.isNotEmpty()
+                runCatching {
+                    setUnderlyingNetworks(if (hasNet) nets.toTypedArray() else null)
+                }
                 if (hasNet != lastNetAvailable) {
                     lastNetAvailable = hasNet
                     try {
@@ -868,9 +891,12 @@ class WisteriaVpnService : VpnService() {
                     } catch (_: Throwable) {
                     }
                 }
-                val currentHandle = nets.firstOrNull()?.networkHandle ?: return
-                if (currentHandle == lastActiveNetHandle) return
+                val primary = nets.firstOrNull() ?: return
+                val currentHandle = primary.networkHandle
+                val currentSig = linkSignature(cm, primary)
+                if (currentHandle == lastActiveNetHandle && currentSig == lastLinkSignature) return
                 lastActiveNetHandle = currentHandle
+                lastLinkSignature = currentSig
 
                 val engState = try {
                     JSONObject(Mobile.status()).optString("state")
@@ -891,12 +917,13 @@ class WisteriaVpnService : VpnService() {
                         watchdogExec.schedule({
                             executor.execute {
                                 if (userStopped || isTearingDown) return@execute
-                                val epoch = cancelEpoch
+                                val epoch = cancelEpoch.get()
+                                val wasAuto = EngineHub.autoProfile
                                 EngineHub.appLog("сеть изменилась — переподключение")
                                 reconnectStep = 0
                                 reconnectQueued.set(false)
                                 teardown(pushState = true, keepForeground = true)
-                                connect("", epoch, fgsRequired = false)
+                                connect("", epoch, fgsRequired = false, keepAuto = wasAuto)
                             }
                         }, 600L, TimeUnit.MILLISECONDS)
                     } catch (_: Throwable) {
@@ -923,6 +950,7 @@ class WisteriaVpnService : VpnService() {
         }
         wisteriaNetCallback = null
         lastActiveNetHandle = null
+        lastLinkSignature = null
         synchronized(netSwitchLock) {
             netSwitchFuture?.cancel(false)
             netSwitchFuture = null
@@ -933,6 +961,10 @@ class WisteriaVpnService : VpnService() {
         stopWatchdog()
         tearingDownDepth.incrementAndGet()
         try {
+            // Cancel any in-flight Go dial/handshake/pump immediately without
+            // waiting on engineLock if connect() is still running.
+            runCatching { Mobile.stop() }
+            runCatching { Mobile.boxStop() }
             synchronized(engineLock) {
                 val (wasBox, boxFd, tunFd) = synchronized(stateLock) {
                     teardownEpoch++
@@ -941,27 +973,6 @@ class WisteriaVpnService : VpnService() {
                     engineIsBox = false
                     tun = null
                     snap
-                }
-                if (wasBox) {
-                    unregisterBoxNetworkMonitor()
-                    try {
-                        Mobile.boxStop()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        boxFd?.close()
-                    } catch (_: Throwable) {
-                    }
-                } else {
-                    try {
-                        Mobile.stop()
-                    } catch (_: Throwable) {
-                    }
-                }
-                unregisterWisteriaNetworkMonitor()
-                try {
-                    tunFd?.close()
-                } catch (_: Throwable) {
                 }
                 EngineHub.profileId = ""
                 EngineHub.profileName = ""
@@ -972,6 +983,15 @@ class WisteriaVpnService : VpnService() {
                 lastNotifText = ""
                 if (pushState) EngineHub.pushEvent("state", statusJson("disconnected"))
                 WisteriaTileService.refresh(this)
+                if (wasBox) {
+                    unregisterBoxNetworkMonitor()
+                    runCatching { Mobile.boxStop() }
+                    runCatching { boxFd?.close() }
+                } else {
+                    runCatching { Mobile.stop() }
+                }
+                unregisterWisteriaNetworkMonitor()
+                runCatching { tunFd?.close() }
                 if (!keepForeground) {
                     try {
                         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
