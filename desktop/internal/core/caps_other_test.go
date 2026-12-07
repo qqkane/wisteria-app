@@ -37,3 +37,33 @@ func TestBinaryHasCapNetAdmin(t *testing.T) {
 		t.Fatal("freshly created binary must not report cap_net_admin")
 	}
 }
+
+func TestGetcapEffectiveCapNetAdmin(t *testing.T) {
+	if !getcapHasEffectiveCapNetAdmin("/usr/bin/sing-box cap_net_admin=ep\n") {
+		t.Fatal("cap_net_admin=ep must pass")
+	}
+	if !getcapHasEffectiveCapNetAdmin("/usr/bin/sing-box cap_net_admin+ep\n") {
+		t.Fatal("cap_net_admin+ep must pass")
+	}
+	if getcapHasEffectiveCapNetAdmin("/usr/bin/sing-box cap_net_admin=p\n") {
+		t.Fatal("permitted-only cap_net_admin=p must NOT pass")
+	}
+	if getcapHasEffectiveCapNetAdmin("/usr/bin/sing-box cap_net_admin=ip\n") {
+		t.Fatal("permitted+inherited without effective must NOT pass")
+	}
+}
+
+func TestResolvedStubAndRouteHelpers(t *testing.T) {
+	if !resolvConfUsesResolvedStub("# comment\nnameserver 127.0.0.53\n") {
+		t.Fatal("expected 127.0.0.53 stub detection")
+	}
+	if resolvConfUsesResolvedStub("nameserver 8.8.8.8\n") {
+		t.Fatal("non-stub resolv.conf must not match")
+	}
+	if !resolvectlHasDefaultRoute("Link 4 (wisteria0)\n     DNS Domain: ~.\n     Default Route: yes\n") {
+		t.Fatal("expected Default Route: yes to match")
+	}
+	if resolvectlHasDefaultRoute("Link 4 (wisteria0)\n     Default Route: no\n") {
+		t.Fatal("Default Route: no must not match")
+	}
+}

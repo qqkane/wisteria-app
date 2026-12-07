@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "2.1.4-rc.1+tui.1"
+TUI_VERSION = "2.1.4+tui.1"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -87,11 +87,43 @@ PROXY_ENV = (
 )
 
 KNOWN_PRESETS = {"fast", "balance", "stealth"}
+KNOWN_TLS_FINGERPRINTS = (
+    "",
+    "firefox_120",
+    "firefox_105",
+    "firefox_102",
+    "firefox_99",
+    "edge_106",
+    "edge_85",
+    "360_11_0",
+    "qq_11_1",
+)
+OBF_UINT_KEYS = (
+    "min_pad", "max_pad", "jitter_us", "jitter_ms", "coalesce_ms",
+    "mimic", "filler_min", "filler_max", "filler_ratio", "rekey", "pow",
+)
+OBF_FLOAT_KEYS = ("obf_mu", "obf_sigma", "dir_balance")
 UINT_RE = re.compile(r"^[0-9]+$")
 FLOAT_RE = re.compile(r"^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$")
-PROFILE_RE = re.compile(r"profile-([0-9a-fA-F]+)\.(toml|json)$")
+PROFILE_RE = re.compile(r"profile-([A-Za-z0-9_-]+)\.(toml|json)$")
 
-CP_ACCENT, CP_MUTED, CP_WARN, CP_ERR, CP_TEXT, CP_HEAD = 1, 2, 3, 4, 5, 6
+(
+    CP_ACCENT,
+    CP_MUTED,
+    CP_WARN,
+    CP_ERR,
+    CP_TEXT,
+    CP_HEAD,
+    CP_VIOLET,
+    CP_SOFT_VIOLET,
+    CP_PALE_VIOLET,
+    CP_DEEP_VIOLET,
+    CP_SILVER,
+    CP_BORDER,
+    CP_SELECTED,
+    CP_OK_BADGE,
+    CP_TUN_BADGE,
+) = range(1, 16)
 
 TUI_SETTINGS = CFG / "tui.json"
 
@@ -110,17 +142,30 @@ STRINGS = {
         "btn_disconnect": "Отключить",
         "btn_add": "+ Конфиг",
         "btn_refresh": "Обновить",
+        "btn_ping": "Пинг",
+        "btn_logs": "Логи",
+        "btn_settings": "Настройки",
         "btn_quit": "Выход",
         "btn_on": "Вкл",
         "btn_off": "Выкл",
         "btn_tun": "TUN",
-        "help_full": " ↑↓ выбор · ⏎ подключить · a добавить · x удалить · d выкл · t TUN · r обновить · q выход",
-        "help_mid": " ↑↓ выбор · ⏎ вкл · a добавить · x удалить · d выкл · t TUN · q выход",
-        "help_short": " ↑↓ · ⏎ вкл · a добавить · d выкл · t TUN · q выход",
+        "help_full": " ↑↓ выбор · ⏎ вкл · Tab панель · / поиск · p/P пинг · v пресет · t TUN · i/w/o/s вкладки · ? справка · q выход",
+        "help_mid": " ↑↓ · ⏎ вкл · Tab панель · / поиск · p пинг · t TUN · o логи · s настройки · q выход",
+        "help_short": " ↑↓ · ⏎ вкл · a доб · d выкл · t TUN · s настр · q выход",
+        "tab_overview": "Обзор",
+        "tab_diag": "Диагностика",
+        "tab_logs": "Логи",
+        "tab_settings": "Настройки",
+        "search_label": "Поиск: ",
+        "search_empty": "фильтр (/ — поиск, Esc — сброс)",
+        "no_matches": "нет совпадений для фильтра",
         "modal_add_title": "НОВЫЙ КОНФИГ — ВСТАВЬ ССЫЛКУ",
         "modal_add_hint": "wisteria:// · wisteria://bundle · http(s) подписка",
         "modal_add_label": "Вставь одну ссылку или URL подписки:",
         "modal_add_keys": "Enter — добавить · Esc — отмена · Ctrl+U — очистить",
+        "modal_setting_title": "ИЗМЕНИТЬ ПАРАМЕТР",
+        "modal_setting_keys": "Enter — сохранить · Esc — отмена · Ctrl+U — очистить",
+        "modal_help_title": "СПРАВКА ПО КЛАВИШАМ",
         "modal_confirm_title": "ПОДТВЕРЖДЕНИЕ",
         "modal_confirm_keys": "y — да · n / Esc — нет",
         "ask_disconnect_app": "Закрыть WisteriaDesktop и выключить VPN? Доступ к ИИ и моделям пропадёт.",
@@ -132,10 +177,14 @@ STRINGS = {
         "busy_connect": "подключаю {name}",
         "busy_disconnect": "выключаю VPN",
         "busy_add": "добавляю конфиг",
+        "busy_ping": "пингую профили",
         "msg_connected": "подключено: {name}",
         "msg_disconnected": "VPN выключен (доступ к ИИ пропадёт)",
         "msg_deleted": "удалён: {name}",
         "msg_refreshed": "обновлено",
+        "msg_pinged": "пинг: {ok}/{total} доступно",
+        "msg_preset": "пресет {name}: {preset}",
+        "msg_setting_saved": "сохранено: {k} = {v}",
         "msg_no_profile": "нет профиля",
         "msg_vpn_off": "VPN уже выключен",
         "msg_busy": "дождись завершения операции",
@@ -161,17 +210,30 @@ STRINGS = {
         "btn_disconnect": "Disconnect",
         "btn_add": "+ Profile",
         "btn_refresh": "Refresh",
+        "btn_ping": "Ping",
+        "btn_logs": "Logs",
+        "btn_settings": "Settings",
         "btn_quit": "Quit",
         "btn_on": "On",
         "btn_off": "Off",
         "btn_tun": "TUN",
-        "help_full": " ↑↓ select · ⏎ connect · a add · x delete · d off · t TUN · r refresh · q quit",
-        "help_mid": " ↑↓ select · ⏎ connect · a add · x delete · d off · t TUN · q quit",
-        "help_short": " ↑↓ · ⏎ connect · a add · d off · t TUN · q quit",
+        "help_full": " ↑↓ select · ⏎ connect · Tab pane · / search · p/P ping · v preset · t TUN · i/w/o/s views · ? help · q quit",
+        "help_mid": " ↑↓ · ⏎ connect · Tab pane · / search · p ping · t TUN · o logs · s settings · q quit",
+        "help_short": " ↑↓ · ⏎ connect · a add · d off · t TUN · s set · q quit",
+        "tab_overview": "Overview",
+        "tab_diag": "Diagnostics",
+        "tab_logs": "Logs",
+        "tab_settings": "Settings",
+        "search_label": "Search: ",
+        "search_empty": "filter (/ search, Esc clear)",
+        "no_matches": "no matching profiles",
         "modal_add_title": "NEW PROFILE — PASTE A LINK",
         "modal_add_hint": "wisteria:// · wisteria://bundle · http(s) subscription",
         "modal_add_label": "Paste one link or subscription URL:",
         "modal_add_keys": "Enter — add · Esc — cancel · Ctrl+U — clear",
+        "modal_setting_title": "EDIT SETTING",
+        "modal_setting_keys": "Enter — save · Esc — cancel · Ctrl+U — clear",
+        "modal_help_title": "KEYBINDINGS HELP",
         "modal_confirm_title": "CONFIRM",
         "modal_confirm_keys": "y — yes · n / Esc — no",
         "ask_disconnect_app": "Close WisteriaDesktop and turn VPN off? AI and model access will be lost.",
@@ -183,10 +245,14 @@ STRINGS = {
         "busy_connect": "connecting {name}",
         "busy_disconnect": "disconnecting VPN",
         "busy_add": "adding profile",
+        "busy_ping": "pinging profiles",
         "msg_connected": "connected: {name}",
         "msg_disconnected": "VPN off (AI access will drop)",
         "msg_deleted": "deleted: {name}",
         "msg_refreshed": "refreshed",
+        "msg_pinged": "ping: {ok}/{total} reachable",
+        "msg_preset": "preset {name}: {preset}",
+        "msg_setting_saved": "saved: {k} = {v}",
         "msg_no_profile": "no profile",
         "msg_vpn_off": "VPN is already off",
         "msg_busy": "wait for the current operation",
@@ -233,7 +299,7 @@ def load_store() -> dict:
     try:
         data = json.loads(PROFILES.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise RuntimeError(f"нет {PROFILES} — запусти WisteriaDesktop хотя бы раз")
+        return {"profiles": [], "subs": [], "active": ""}
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"битый {PROFILES}: {exc}")
     if not isinstance(data, dict):
@@ -529,6 +595,33 @@ def parse_wisteria_bundle(raw: str) -> list[dict]:
     servers = doc.get("servers") or []
     if not servers:
         raise ValueError("в наборе нет ни одного сервера")
+    lvl_raw = str(doc.get("lvl") or "").strip().lower()
+    preset = {"balanced": "balance", "paranoid": "stealth"}.get(lvl_raw, lvl_raw)
+    if preset and preset not in KNOWN_PRESETS:
+        raise ValueError(f"неизвестный уровень обфускации {lvl_raw!r} (нужен fast|balance|stealth)")
+    bundle_fields: dict[str, str] = {}
+    if preset:
+        bundle_fields["preset"] = preset
+    obf = doc.get("obf")
+    if isinstance(obf, dict):
+        for k in OBF_UINT_KEYS:
+            v = str(obf.get(k) or "").strip()
+            if v:
+                if not valid_obf_uint(v):
+                    raise ValueError(f"wisteria: {k} = {v!r} — нужно неотрицательное целое")
+                bundle_fields[k] = v
+        for k in OBF_FLOAT_KEYS:
+            v = str(obf.get(k) or "").strip()
+            if v:
+                if not valid_obf_float(v):
+                    raise ValueError(f"wisteria: {k} = {v!r} — нужно число (TOML float)")
+                bundle_fields[k] = v
+    pow_top = doc.get("pow")
+    if pow_top is not None and pow_top != "":
+        if isinstance(pow_top, bool) or not valid_obf_uint(str(pow_top).strip()):
+            raise ValueError(f"wisteria: pow = {pow_top!r} — нужно неотрицательное целое")
+        if int(str(pow_top).strip()) > 0 and "pow" not in bundle_fields:
+            bundle_fields["pow"] = str(pow_top).strip()
     name = str(doc.get("name") or "")[:64]
     client_priv = ""
     key = str(doc.get("key") or "").strip()
@@ -573,7 +666,7 @@ def parse_wisteria_bundle(raw: str) -> list[dict]:
             "host": host,
             "port": port,
             "raw": raw if len(servers) == 1 else "",
-            "fields": {},
+            "fields": dict(bundle_fields),
         }
         if tr == "tls":
             p["transport"] = "tls"
@@ -1250,22 +1343,36 @@ def qstr(v: str) -> str:
     return json.dumps(str(v), ensure_ascii=False)
 
 
-def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: str) -> str:
+def _jitter_micro_to_ms(raw: str) -> int | None:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return (n + 999) // 1000
+
+
+def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: str,
+                  client_opts: dict | None = None) -> str:
     if profile_type(p) != VS:
         raise ValueError("профиль не wisteria")
     priv = str(p.get("client_priv") or "")
     if not priv:
         raise ValueError("у профиля нет client key (static_private)")
     f = p.get("fields") or {}
-    for k in ("min_pad", "max_pad", "jitter_us", "jitter_ms", "coalesce_ms",
-              "mimic", "filler_min", "filler_max", "filler_ratio", "rekey", "pow"):
+    for k in OBF_UINT_KEYS:
         v = str(f.get(k) or "")
         if v and not valid_obf_uint(v):
             raise ValueError(f"wisteria: {k} = {v!r} — нужно неотрицательное целое")
-    for k in ("obf_mu", "obf_sigma", "dir_balance"):
+    for k in OBF_FLOAT_KEYS:
         v = str(f.get(k) or "")
         if v and not valid_obf_float(v):
             raise ValueError(f"wisteria: {k} = {v!r} — нужно число (TOML float)")
+    copts = client_opts or {}
+    tls_fp = str(copts.get("tls_fingerprint") or "").strip().lower()
+    if tls_fp not in KNOWN_TLS_FINGERPRINTS:
+        raise ValueError(f"wisteria: неизвестный tls_fingerprint {tls_fp!r}")
     normalize_tls(p)
     tls = p.get("transport") == "tls"
     ep = profile_endpoint(p)
@@ -1275,6 +1382,12 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
     w = out.append
     w("[client]")
     w(f"socks5_listen = {qstr(socks_listen)}")
+    if copts.get("quiet_health"):
+        w("quiet_health = true")
+    if tls_fp:
+        w(f"tls_fingerprint = {qstr(tls_fp)}")
+    if copts.get("intls_shaping"):
+        w("intls_shaping = true")
     w("")
     w("[server]")
     w(f"endpoint  = {qstr(ep)}")
@@ -1298,6 +1411,8 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
     w('pattern              = "auto"')
     w(f"static_private       = {qstr(priv)}")
     w(f"server_static_public = {qstr(pub)}")
+    if str(f.get("pow") or "").isdigit() and int(str(f.get("pow"))) > 0:
+        w(f"pow_difficulty       = {int(str(f.get('pow')))}")
     w("")
     w("[relay]")
     w('mode = "direct"')
@@ -1310,7 +1425,8 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
     preset = str(f.get("preset") or default_preset or "")
     if preset not in KNOWN_PRESETS:
         preset = ""
-    any_obf = bool(preset)
+    jitter_ms = _jitter_micro_to_ms(str(f.get("jitter_us") or ""))
+    any_obf = bool(preset) or jitter_ms is not None
     w("[obfuscation]")
     if preset:
         w(f"lvl = {qstr(preset)}")
@@ -1324,8 +1440,8 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
         w(f"min_pad = {f['min_pad']}")
         w(f"max_pad = {f.get('max_pad') or f['min_pad']}")
         any_obf = True
-    if f.get("jitter_us"):
-        w(f"jitter_micro_ms = {f['jitter_us']}")
+    if jitter_ms is not None:
+        w(f"jitter_micro_ms = {jitter_ms}")
         any_obf = True
     if f.get("jitter_ms"):
         w(f"jitter_mean_ms = {f['jitter_ms']}")
@@ -1349,8 +1465,6 @@ def wisteria_toml(p: dict, socks_listen: str, bypass_ru: bool, default_preset: s
     if f.get("rekey"):
         w(f"rekey_frames = {f['rekey']}")
         any_obf = True
-    if f.get("pow"):
-        w("# server requires PoW: difficulty carried in crypto config")
     if not any_obf:
         w("# server defaults")
     w("")
@@ -1394,25 +1508,57 @@ def parse_route_list(raw: str) -> tuple[list[str], list[str]]:
     return domains, cidrs
 
 
-def parse_dns_url(raw: str) -> tuple[str, str, int | None]:
+def parse_dns_url(raw: str) -> tuple[str, str, int | None, str]:
     addr = (raw or "").strip()
     if not addr:
-        return "udp", "8.8.8.8", None
+        return "udp", "8.8.8.8", None, ""
     if addr.lower() == "local":
-        return "local", "", None
-    parsed = urllib.parse.urlparse(addr)
+        return "local", "", None, ""
+    to_parse = addr if "://" in addr else f"udp://{addr}"
+    parsed = urllib.parse.urlparse(to_parse)
     typ = (parsed.scheme or "udp").lower()
     if typ not in ("udp", "tcp", "tls", "https", "quic", "h3"):
         typ = "udp"
     host = parsed.hostname or ""
     port = parsed.port if parsed.port and 1 <= parsed.port <= 65535 else None
+    path = parsed.path or ""
     if not host:
         host, _, port_s = addr.partition(":")
         if port_s.isdigit():
             port = int(port_s)
     if not host:
-        return "udp", "8.8.8.8", None
-    return typ, host, port
+        return "udp", "8.8.8.8", None, ""
+    return typ, host, port, path
+
+
+def _build_dns_server(tag: str, raw_addr: str, detour: str | None = None,
+                      new_format: bool = True, tcp_only: bool = False) -> dict:
+    typ, host, port, path = parse_dns_url(raw_addr)
+    if tcp_only and (typ == "local" or not host):
+        typ, host, port, path = "tcp", "8.8.8.8", None, ""
+    elif typ == "local" or not host:
+        if detour:
+            typ, host, port, path = "udp", "8.8.8.8", None, ""
+        else:
+            return {"type": "local", "tag": tag}
+    if tcp_only and typ in ("udp", "quic", "h3"):
+        typ = "tcp"
+    if not new_format:
+        raw_out = f"{typ}://{host}" + (f":{port}" if port else "") + (path if typ in ("https", "h3") else "")
+        srv: dict = {"tag": tag, "address": raw_out}
+        if detour:
+            srv["detour"] = detour
+        return srv
+    srv = {"type": typ, "tag": tag, "server": host}
+    if port:
+        srv["server_port"] = port
+    if typ in ("https", "h3"):
+        srv["path"] = path or "/dns-query"
+    if detour:
+        srv["detour"] = detour
+    if not _is_ip_literal(host):
+        srv["domain_resolver"] = "local"
+    return srv
 
 
 def singbox_caps(binary: str) -> tuple[bool, bool]:
@@ -1427,7 +1573,7 @@ def singbox_caps(binary: str) -> tuple[bool, bool]:
     return True, True
 
 
-def singbox_config(p: dict, settings: dict) -> dict:
+def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
     f = p.get("fields") or {}
     o: dict = {"tag": "proxy", "server": str(p.get("host") or ""), "server_port": int(p.get("port") or 0)}
     t = profile_type(p)
@@ -1534,16 +1680,45 @@ def singbox_config(p: dict, settings: dict) -> dict:
         raise ValueError("пустой адрес сервера")
 
     binary = singbox_binary(settings)
-    modern, new_dns = singbox_caps(binary) if binary else (True, True)
+    modern, new_dns = singbox_caps(str(binary)) if binary else (True, True)
     direct_d, direct_c = parse_route_list(settings.get("route_direct") or "")
     block_d, block_c = parse_route_list(settings.get("route_block") or "")
     rules: list[dict] = []
+    outbounds = [o, {"type": "direct", "tag": "direct"}]
+    inbounds: list[dict] = [{
+        "type": "mixed",
+        "tag": "in",
+        "listen": listen_host(settings),
+        "listen_port": local_port(settings),
+    }]
+    route: dict = {"final": "proxy"}
+    if unified_tun:
+        server_cidrs = _cidr_list(resolve_profile_server_ips(p))
+        inbounds.append(_build_tun_inbound(
+            settings=settings,
+            modern=modern,
+            server_cidrs=server_cidrs,
+            direct_cidrs=_cidr_list(direct_c),
+        ))
+        route["auto_detect_interface"] = True
+        if modern:
+            rules.extend([
+                {"action": "sniff"},
+                {"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"},
+                {"inbound": ["tun-in"], "port": 53, "action": "hijack-dns"},
+            ])
+        else:
+            rules.append({"inbound": ["tun-in"], "protocol": "dns", "outbound": "dns-out"})
+            outbounds.append({"type": "dns", "tag": "dns-out"})
+        rules.append({"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"})
+        if server_cidrs:
+            rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
     if settings.get("bypass_lan"):
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:
         rules.append({"domain_suffix": direct_d, "outbound": "direct"})
     if direct_c:
-        rules.append({"ip_cidr": direct_c, "outbound": "direct"})
+        rules.append({"ip_cidr": _cidr_list(direct_c), "outbound": "direct"})
     has_block = bool(block_d or block_c)
 
     def block_rule(match: dict) -> dict:
@@ -1556,44 +1731,39 @@ def singbox_config(p: dict, settings: dict) -> dict:
     if block_d:
         rules.append(block_rule({"domain_suffix": block_d}))
     if block_c:
-        rules.append(block_rule({"ip_cidr": block_c}))
-    outbounds = [o, {"type": "direct", "tag": "direct"}]
+        rules.append(block_rule({"ip_cidr": _cidr_list(block_c)}))
     if has_block and not modern:
         outbounds.append({"type": "block", "tag": "block"})
-    route: dict = {"final": "proxy"}
     if rules:
         route["rules"] = rules
     cfg: dict = {
         "log": {"level": settings.get("log_level") or "warn", "timestamp": True},
-        "inbounds": [{
-            "type": "mixed",
-            "tag": "in",
-            "listen": listen_host(settings),
-            "listen_port": local_port(settings),
-        }],
+        "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route,
     }
     remote_dns = str(settings.get("remote_dns") or "").strip()
     if new_dns:
         servers: list[dict] = []
-        if remote_dns:
-            typ, host, port = parse_dns_url(remote_dns)
-            if typ == "local":
-                servers.append({"type": "local", "tag": "remote"})
-            else:
-                srv = {"type": typ, "tag": "remote", "server": host}
-                if port:
-                    srv["server_port"] = port
-                servers.append(srv)
-            route["default_domain_resolver"] = "remote"
-        else:
+        if unified_tun:
+            eff_dns = remote_dns or "udp://8.8.8.8"
+            servers.append(_build_dns_server("remote", eff_dns, "proxy", new_format=True))
+            servers.append({"type": "local", "tag": "local"})
             route["default_domain_resolver"] = "local"
-        servers.append({"type": "local", "tag": "local"})
-        cfg["dns"] = {"servers": servers}
+            cfg["dns"] = {"servers": servers, "final": "remote"}
+        else:
+            if remote_dns:
+                servers.append(_build_dns_server("remote", remote_dns, None, new_format=True))
+                route["default_domain_resolver"] = "remote"
+            else:
+                route["default_domain_resolver"] = "local"
+            servers.append({"type": "local", "tag": "local"})
+            cfg["dns"] = {"servers": servers}
+    elif unified_tun:
+        eff_dns = remote_dns or "udp://8.8.8.8"
+        cfg["dns"] = {"servers": [{"tag": "remote", "address": eff_dns, "detour": "proxy"}]}
     elif remote_dns:
         cfg["dns"] = {"servers": [{"tag": "remote", "address": remote_dns}]}
-        route["default_domain_resolver"] = "remote"
     return cfg
 
 
@@ -1818,28 +1988,87 @@ def tun_interface_up() -> bool:
             and "UP" in out.stdout)
 
 
+def _tun_device_error() -> str | None:
+    try:
+        fd = os.open("/dev/net/tun", os.O_RDWR)
+        os.close(fd)
+        return None
+    except FileNotFoundError:
+        return "TUN: отсутствует /dev/net/tun (в контейнере или ядре не загружен модуль tun)"
+    except PermissionError as exc:
+        return f"TUN: нет доступа к /dev/net/tun: {exc}"
+    except OSError as exc:
+        return f"TUN: ошибка /dev/net/tun: {exc}"
+
+
+def _getcap_has_effective_net_admin(out: str) -> bool:
+    for token in (out or "").lower().split():
+        if "cap_net_admin" not in token:
+            continue
+        sep = token.find("=")
+        if sep < 0:
+            sep = token.find("+")
+        if sep >= 0 and "e" in token[sep + 1:]:
+            return True
+    return False
+
+
 def tun_cap_error(singbox: Path) -> str | None:
     """Empty when the helper can create TUN, otherwise a ready-to-run hint."""
     if os.geteuid() == 0:
-        return None
+        return _tun_device_error()
     try:
         out = subprocess.run(["getcap", str(singbox)], capture_output=True,
-                            text=True, timeout=3).stdout.lower()
-        if "cap_net_admin" in out:
-            return None
+                             text=True, timeout=3).stdout
+        if _getcap_has_effective_net_admin(out):
+            return _tun_device_error()
     except Exception:
         pass
     # getcap may be absent (minimal installs); read the file capability xattr
-    # directly. Bit 12 of the permitted set is CAP_NET_ADMIN.
+    # directly. Bit 0 of magic_etc (VFS_CAP_FLAGS_EFFECTIVE) and bit 12 of
+    # permitted (CAP_NET_ADMIN) must both be set.
     try:
         data = os.getxattr(singbox, "security.capability")
-        if len(data) >= 8 and int.from_bytes(data[4:8], "little") & (1 << 12):
-            return None
+        if len(data) >= 8:
+            magic_etc = int.from_bytes(data[0:4], "little")
+            permitted_low = int.from_bytes(data[4:8], "little")
+            if (magic_etc & 0x01) and (permitted_low & (1 << 12)):
+                return _tun_device_error()
     except (OSError, AttributeError):
         pass
-    return ("TUN требует CAP_NET_ADMIN на бинаре sing-box:\n"
+    return ("TUN требует CAP_NET_ADMIN (+ep) на бинаре sing-box:\n"
             f"  sudo setcap cap_net_admin=+ep {singbox}\n"
             "после этого TUN работает без запуска TUI от root")
+
+
+def _resolvectl_has_default_route(out: str) -> bool:
+    for line in (out or "").splitlines():
+        if "default route:" in line.lower():
+            return "yes" in line.lower()
+    return False
+
+
+def tun_dns_leak_warning(iface: str = TUN_IFACE) -> str | None:
+    """Warn if systemd-resolved stub is active and TUN has no DNS route."""
+    try:
+        resolv = Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if "127.0.0.53" not in resolv:
+        return None
+    if not tun_interface_up():
+        return None
+    try:
+        res = subprocess.run(["resolvectl", "status", iface], capture_output=True,
+                             text=True, timeout=2)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    if _resolvectl_has_default_route(res.stdout):
+        return None
+    return (f"DNS: systemd-resolved не направил DNS в {iface} (возможна утечка мимо TUN; "
+            f"нужно правило Polkit для org.freedesktop.resolve1.* или запуск от root)")
 
 
 def resolve_server_ips(host: str) -> list[str]:
@@ -1869,20 +2098,105 @@ def resolve_server_ips(host: str) -> list[str]:
     return out
 
 
+def resolve_profile_server_ips(p: dict) -> list[str]:
+    """Resolve primary host plus any failover hosts in fields['servers']."""
+    ips: list[str] = []
+    last_err: Exception | None = None
+    hosts: list[str] = []
+    main_host = str(p.get("host") or "").strip()
+    if main_host:
+        hosts.append(main_host)
+    extra = str((p.get("fields") or {}).get("servers") or "")
+    for raw_ep in extra.split(","):
+        raw_ep = raw_ep.strip()
+        if not raw_ep:
+            continue
+        try:
+            h, _ = split_host_port(raw_ep)
+        except ValueError:
+            h = raw_ep.strip("[]")
+        if h and h not in hosts:
+            hosts.append(h)
+    for h in hosts:
+        try:
+            for ip in resolve_server_ips(h):
+                if ip not in ips:
+                    ips.append(ip)
+        except Exception as exc:
+            if last_err is None:
+                last_err = exc
+    if not ips:
+        raise RuntimeError(str(last_err or "TUN: у профиля пустой адрес сервера"))
+    return ips
+
+
+def host_ipv6_enabled() -> bool:
+    for path in (
+        Path("/proc/sys/net/ipv6/conf/all/disable_ipv6"),
+        Path("/proc/sys/net/ipv6/conf/default/disable_ipv6"),
+    ):
+        try:
+            if path.read_text(encoding="utf-8").strip() != "0":
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _cidr_list(ips: list[str]) -> list[str]:
     out: list[str] = []
     for raw in ips:
-        try:
-            ip = ipaddress.ip_address(raw)
-        except ValueError:
+        s = (raw or "").strip()
+        if not s:
             continue
-        cidr = f"{ip}/{32 if ip.version == 4 else 128}"
-        if cidr not in out:
-            out.append(cidr)
+        if "/" in s:
+            try:
+                net = ipaddress.ip_network(s, strict=False)
+                norm = str(net)
+            except ValueError:
+                continue
+        else:
+            try:
+                ip = ipaddress.ip_address(s)
+                norm = f"{ip}/{32 if ip.version == 4 else 128}"
+            except ValueError:
+                continue
+        if norm not in out:
+            out.append(norm)
     return out
 
 
-def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path) -> dict:
+def _build_tun_inbound(settings: dict, modern: bool, server_cidrs: list[str],
+                       direct_cidrs: list[str] | None = None,
+                       enable_ipv6: bool | None = None) -> dict:
+    stack = str(settings.get("tun_stack") or "mixed")
+    if stack not in ("mixed", "gvisor", "system"):
+        stack = "mixed"
+    strict = bool(settings.get("tun_strict_route"))
+    use_v6 = host_ipv6_enabled() if enable_ipv6 is None else enable_ipv6
+    addrs = ["172.19.0.1/30"]
+    if use_v6:
+        addrs.append("fdfe:dcba:9876::1/126")
+    excl = _cidr_list(list(server_cidrs) + list(direct_cidrs or []))
+    inbound: dict = {
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": TUN_IFACE,
+        "address": addrs,
+        "mtu": 9000,
+        "auto_route": True,
+        "strict_route": strict,
+        "stack": stack,
+    }
+    if not modern:
+        inbound["sniff"] = True
+    if excl:
+        inbound["route_exclude_address"] = excl
+    return inbound
+
+
+def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
+               enable_ipv6: bool | None = None) -> dict:
     """Render the sing-box TUN helper config (1.12+ schema)."""
     modern, new_dns = singbox_caps(str(singbox))
     if not modern or not new_dns:
@@ -1890,38 +2204,46 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path) -> dict:
     port = local_port(settings)
     socks_host, socks_port = "127.0.0.1", port
     tcp_only = profile_type(p) == VS
-    server_cidrs = _cidr_list(resolve_server_ips(str(p.get("host") or "")))
-
-    stack = str(settings.get("tun_stack") or "mixed")
-    if stack not in ("mixed", "gvisor", "system"):
-        stack = "mixed"
-    strict = bool(settings.get("tun_strict_route"))
+    server_cidrs = _cidr_list(resolve_profile_server_ips(p))
+    direct_d, direct_c = parse_route_list(settings.get("route_direct") or "")
+    block_d, block_c = parse_route_list(settings.get("route_block") or "")
+    direct_cidrs = _cidr_list(direct_c)
+    block_cidrs = _cidr_list(block_c)
     bypass_lan = bool(settings.get("bypass_lan"))
+    try:
+        resolved_core = str(Path(core_path).resolve())
+    except OSError:
+        resolved_core = str(core_path)
 
-    inbound: dict = {
-        "type": "tun",
-        "tag": "tun-in",
-        "interface_name": TUN_IFACE,
-        "address": ["172.19.0.1/30"],
-        "mtu": 9000,
-        "auto_route": True,
-        "strict_route": strict,
-        "stack": stack,
-    }
-    if server_cidrs:
-        inbound["route_exclude_address"] = server_cidrs
+    inbound = _build_tun_inbound(
+        settings=settings,
+        modern=modern,
+        server_cidrs=server_cidrs,
+        direct_cidrs=direct_cidrs,
+        enable_ipv6=enable_ipv6,
+    )
 
     rules: list[dict] = [
         {"action": "sniff"},
+        # Match core process BEFORE hijack-dns so wisteria-client / xray DNS
+        # queries for domain endpoints or bypass_ru never loop into proxy.
+        {"process_path": [resolved_core], "outbound": "direct"},
         {"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"},
         {"inbound": ["tun-in"], "port": 53, "action": "hijack-dns"},
         {"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"},
     ]
     if server_cidrs:
         rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
-    rules.append({"process_path": [str(core_path)], "outbound": "direct"})
     if bypass_lan:
         rules.append({"ip_is_private": True, "outbound": "direct"})
+    if direct_d:
+        rules.append({"domain_suffix": direct_d, "outbound": "direct"})
+    if direct_cidrs:
+        rules.append({"ip_cidr": direct_cidrs, "outbound": "direct"})
+    if block_d:
+        rules.append({"domain_suffix": block_d, "action": "reject"})
+    if block_cidrs:
+        rules.append({"ip_cidr": block_cidrs, "action": "reject"})
     if tcp_only:
         # The Wisteria core's SOCKS is TCP-only: reject UDP immediately so
         # QUIC/HTTP3 falls back instead of stalling for ten seconds.
@@ -1938,19 +2260,13 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path) -> dict:
 
     # DNS is hijacked inside the helper and resolved through the SOCKS
     # upstream. A TCP-only upstream cannot use UDP/QUIC DNS transports.
-    dns_type, dns_host, dns_port = parse_dns_url(str(settings.get("remote_dns") or ""))
-    if dns_type == "local" or not dns_host:
-        # A local resolver cannot be forced through the tunnel; use the
-        # normal remote default instead of emitting an invalid server.
-        dns_type, dns_host, dns_port = "udp", "8.8.8.8", None
-    if tcp_only and dns_type in ("udp", "quic", "h3"):
-        dns_type = "tcp"
-    remote: dict = {"type": dns_type, "tag": "remote", "server": dns_host,
-                    "detour": "proxy"}
-    if dns_port:
-        remote["server_port"] = dns_port
-    if not _is_ip_literal(dns_host):
-        remote["domain_resolver"] = "local"
+    remote = _build_dns_server(
+        "remote",
+        str(settings.get("remote_dns") or ""),
+        detour="proxy",
+        new_format=True,
+        tcp_only=tcp_only,
+    )
 
     route: dict = {
         "rules": rules,
@@ -1981,6 +2297,21 @@ def _is_ip_literal(value: str) -> bool:
         return False
 
 
+def _wait_tun_down(timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not tun_interface_up():
+            return
+        time.sleep(0.1)
+
+
+def _read_log_tail(log_path: Path, lines: int = 6) -> str:
+    try:
+        return "\n".join(log_path.read_text(errors="replace").splitlines()[-lines:])
+    except Exception:
+        return ""
+
+
 def start_tun_helper(p: dict, settings: dict, core_path: Path,
                      core_pid: int | None = None) -> None:
     """Start sing-box TUN in front of the core's SOCKS and wait for it."""
@@ -1993,10 +2324,7 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
         raise RuntimeError(hint)
     # A previous session may still be tearing down its adapter; give it a
     # moment instead of failing with "device busy" on a normal reconnect.
-    for _ in range(30):
-        if not tun_interface_up():
-            break
-        time.sleep(0.1)
+    _wait_tun_down(3.0)
     if tun_interface_up():
         raise RuntimeError(f"TUN: интерфейс {TUN_IFACE} уже существует — "
                            "закрой WisteriaDesktop или другой VPN-клиент")
@@ -2015,7 +2343,9 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
     # the TUI itself exits after `--connect` (the helper must not outlive
     # its upstream and black-hole the machine).
     script = ('"$WST_TUN_BIN" run -c "$WST_TUN_CFG" >>"$WST_TUN_LOG" 2>&1 & h=$!; '
-              'while kill -0 "$WST_CORE_PID" 2>/dev/null; do sleep 1; done; '
+              'while kill -0 "$WST_CORE_PID" 2>/dev/null; do '
+              'kill -0 "$h" 2>/dev/null || { wait "$h" 2>/dev/null; exit 1; }; '
+              'sleep 0.5; done; '
               'kill "$h" 2>/dev/null; wait "$h" 2>/dev/null')
     env = os.environ.copy()
     env.update({
@@ -2025,9 +2355,11 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
         "WST_CORE_PID": str(core_pid if core_pid else core_pid_of_profile(p)),
     })
     try:
-        subprocess.Popen(["/bin/sh", "-c", script], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True, env=env)
+        helper = subprocess.Popen(
+            ["/bin/sh", "-c", script], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, env=env,
+        )
     except Exception as exc:
         raise RuntimeError(f"TUN: не удалось запустить sing-box: {exc}")
 
@@ -2035,12 +2367,15 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
     while time.monotonic() < deadline:
         if tun_interface_up():
             return
+        if helper.poll() is not None:
+            tail = _read_log_tail(log_path)
+            raise RuntimeError(
+                f"TUN (sing-box) завершился (код {helper.returncode})"
+                + (f"\n{tail}" if tail else f" (лог {log_path})")
+            )
         time.sleep(0.25)
-    tail = ""
-    try:
-        tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-6:])
-    except Exception:
-        pass
+    _signal_core(helper.pid, signal.SIGTERM)
+    tail = _read_log_tail(log_path)
     raise RuntimeError(f"TUN: {TUN_IFACE} не появился за 15 с"
                        + (f"\n{tail}" if tail else f" (лог {log_path})"))
 
@@ -2063,12 +2398,19 @@ def core_pid_of_profile(p: dict) -> int:
 def start_core(p: dict, settings: dict) -> int:
     t = profile_type(p)
     port = local_port(settings)
+    tun_on = bool(settings.get("tun_enabled"))
+    unified_tun = tun_on and t != VS
     if t == VS:
         core = wisteria_binary(settings)
         cfg_path = RUNTIME / f"profile-{p['id']}.toml"
         bypass = not bool(settings.get("no_bypass_ru"))
         preset = str(settings.get("wisteria_preset") or "balance")
-        text = wisteria_toml(p, f"{listen_host(settings)}:{port}", bypass, preset)
+        client_opts = {
+            "quiet_health": bool(settings.get("quiet_health")),
+            "tls_fingerprint": str(settings.get("tls_fingerprint") or ""),
+            "intls_shaping": bool(settings.get("intls_shaping")),
+        }
+        text = wisteria_toml(p, f"{listen_host(settings)}:{port}", bypass, preset, client_opts=client_opts)
         write_config(cfg_path, text)
         args = [str(core), "--config", str(cfg_path),
                 "--serverkey-cache", str(CFG / f"serverkey-{p['id']}.cache"),
@@ -2077,8 +2419,19 @@ def start_core(p: dict, settings: dict) -> int:
         core = singbox_binary(settings)
         if core is None:
             raise RuntimeError("sing-box не найден — положи бинарь в ~/.config/wisteria-desktop/bin/")
+        if unified_tun:
+            hint = tun_cap_error(core)
+            if hint:
+                raise RuntimeError(hint)
+            _wait_tun_down(3.0)
+            if tun_interface_up():
+                raise RuntimeError(f"TUN: интерфейс {TUN_IFACE} уже существует — "
+                                   "закрой WisteriaDesktop или другой VPN-клиент")
         cfg_path = RUNTIME / f"profile-{p['id']}.json"
-        write_config(cfg_path, json.dumps(singbox_config(p, settings), ensure_ascii=False, indent=2) + "\n")
+        write_config(
+            cfg_path,
+            json.dumps(singbox_config(p, settings, unified_tun=unified_tun), ensure_ascii=False, indent=2) + "\n",
+        )
         args = [str(core), "run", "-c", str(cfg_path)]
 
     log_path = RUNTIME / "wisteria-tui-core.log"
@@ -2094,11 +2447,7 @@ def start_core(p: dict, settings: dict) -> int:
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            tail = ""
-            try:
-                tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-5:])
-            except Exception:
-                pass
+            tail = _read_log_tail(log_path, 5)
             raise RuntimeError(f"ядро упало (код {proc.returncode})" + (f": {tail}" if tail else ""))
         if port_open(port):
             break
@@ -2135,7 +2484,25 @@ def start_core(p: dict, settings: dict) -> int:
     for cpid, cprof, _engine in managed_cores():
         if cpid != serving_pid and cprof == p.get("id"):
             _signal_core(cpid, signal.SIGTERM)
-    if settings.get("tun_enabled"):
+    if unified_tun:
+        tun_deadline = time.monotonic() + 15
+        while time.monotonic() < tun_deadline:
+            if tun_interface_up():
+                break
+            if proc.poll() is not None:
+                tail = _read_log_tail(log_path, 6)
+                stop_cores()
+                raise RuntimeError(
+                    f"TUN (sing-box) завершился (код {proc.returncode})"
+                    + (f"\n{tail}" if tail else f" (лог {log_path})")
+                )
+            time.sleep(0.25)
+        else:
+            tail = _read_log_tail(log_path, 6)
+            stop_cores()
+            raise RuntimeError(f"TUN: {TUN_IFACE} не появился за 15 с"
+                               + (f"\n{tail}" if tail else f" (лог {log_path})"))
+    elif tun_on:
         try:
             start_tun_helper(p, settings, core, serving_pid)
         except Exception:
@@ -2299,6 +2666,18 @@ def resolve_profile(query: str, profiles: list[dict]) -> dict:
 
 # -------------------------------------------------------------------- curses
 
+LOGO_FONT = {
+    " ": ["00000"] * 7,
+    "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "I": ["11111", "00100", "00100", "00100", "00100", "00100", "11111"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+}
+
+
 def init_colors() -> None:
     if not curses.has_colors():
         return
@@ -2307,21 +2686,113 @@ def init_colors() -> None:
         curses.use_default_colors()
     except curses.error:
         pass
-    pair = curses.init_pair
+
+    def pair(num: int, fg: int, bg: int = -1) -> None:
+        try:
+            curses.init_pair(num, fg, bg)
+        except curses.error:
+            pass
+
     if getattr(curses, "COLORS", 0) >= 256:
-        pair(CP_ACCENT, 49, -1)
-        pair(CP_MUTED, 244, -1)
-        pair(CP_WARN, 214, -1)
-        pair(CP_ERR, 196, -1)
-        pair(CP_TEXT, 252, -1)
-        pair(CP_HEAD, 87, -1)
+        pair(CP_ACCENT, 48)          # emerald green (live/good)
+        pair(CP_MUTED, 245)          # subtle cool gray
+        pair(CP_WARN, 220)           # amber yellow
+        pair(CP_ERR, 203)            # soft red
+        pair(CP_TEXT, 252)           # clean silver-white text
+        pair(CP_HEAD, 153)           # icy steel blue headers
+        pair(CP_VIOLET, 99)          # OwerStudio core violet
+        pair(CP_SOFT_VIOLET, 141)    # soft lavender
+        pair(CP_PALE_VIOLET, 189)    # pale lavender
+        pair(CP_DEEP_VIOLET, 54)     # deep violet shadow
+        pair(CP_SILVER, 252)
+        pair(CP_BORDER, 239)         # crisp frame lines
+        pair(CP_SELECTED, 255, 54)   # white on deep violet highlight
+        pair(CP_OK_BADGE, 16, 48)    # black on emerald pill
+        pair(CP_TUN_BADGE, 255, 99)  # white on violet pill
     else:
-        pair(CP_ACCENT, curses.COLOR_GREEN, -1)
-        pair(CP_MUTED, curses.COLOR_WHITE, -1)
-        pair(CP_WARN, curses.COLOR_YELLOW, -1)
-        pair(CP_ERR, curses.COLOR_RED, -1)
-        pair(CP_TEXT, curses.COLOR_WHITE, -1)
-        pair(CP_HEAD, curses.COLOR_CYAN, -1)
+        pair(CP_ACCENT, curses.COLOR_GREEN)
+        pair(CP_MUTED, curses.COLOR_CYAN)
+        pair(CP_WARN, curses.COLOR_YELLOW)
+        pair(CP_ERR, curses.COLOR_RED)
+        pair(CP_TEXT, curses.COLOR_WHITE)
+        pair(CP_HEAD, curses.COLOR_CYAN)
+        pair(CP_VIOLET, curses.COLOR_MAGENTA)
+        pair(CP_SOFT_VIOLET, curses.COLOR_MAGENTA)
+        pair(CP_PALE_VIOLET, curses.COLOR_WHITE)
+        pair(CP_DEEP_VIOLET, curses.COLOR_BLUE)
+        pair(CP_SILVER, curses.COLOR_WHITE)
+        pair(CP_BORDER, curses.COLOR_BLUE)
+        pair(CP_SELECTED, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        pair(CP_OK_BADGE, curses.COLOR_BLACK, curses.COLOR_GREEN)
+        pair(CP_TUN_BADGE, curses.COLOR_WHITE, curses.COLOR_MAGENTA)
+
+
+def _compact_logo_lines(text: str) -> list[str]:
+    glyphs = [LOGO_FONT.get(ch, LOGO_FONT[" "]) for ch in text.upper()]
+    rows: list[str] = []
+    for row in range(0, 7, 2):
+        line = ""
+        for glyph in glyphs:
+            top = glyph[row]
+            bot = glyph[row + 1] if row + 1 < 7 else "00000"
+            for t, b in zip(top, bot):
+                line += ("█" if (t == "1" and b == "1") else "▀" if t == "1" else "▄" if b == "1" else " ")
+            line += " "
+        rows.append(line.rstrip())
+    return rows
+
+
+def _shade_logo_lines(lines: list[str], fill: str) -> list[str]:
+    return ["".join(fill if ch != " " else " " for ch in line) for line in lines]
+
+
+def ping_profile(p: dict, timeout: float = 2.2) -> int:
+    host = str(p.get("host") or "").strip().strip("[]")
+    port = int(p.get("port") or 0)
+    if not host or port <= 0:
+        return -1
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return max(1, int((time.monotonic() - t0) * 1000))
+    except OSError:
+        return -1
+
+
+def classify_log_line(line: str) -> str:
+    low = line.lower()
+    if any(k in low for k in ("handshake refused", "unauthorized", "rejected", "forbidden")):
+        return "blocked"
+    if any(k in low for k in ("fatal", "panic", "error", "permission denied", "failed")):
+        return "err"
+    if any(k in low for k in ("warn", "cannot reach", "timed out", "timeout", "reconnect")):
+        return "warn"
+    if any(k in low for k in ("connected", "tunnel up", "inbound/tun", "started")):
+        return "ok"
+    return "info"
+
+
+def parse_wisteria_health_line(lines: list[str]) -> dict | None:
+    for line in reversed(lines):
+        m = re.search(r"health:\s*rtt=(\d+)\s*ms\s+loss=([0-9.]+)%\s+pings=(\d+)", line)
+        if m:
+            return {"rtt": int(m.group(1)), "loss": m.group(2), "pings": int(m.group(3))}
+    return None
+
+
+def probe_version_short(path: Path | None) -> str:
+    if path is None:
+        return "—"
+    for flag in ("--version", "version"):
+        try:
+            out = subprocess.run([str(path), flag], capture_output=True, text=True, timeout=2).stdout.strip()
+            if out:
+                m = re.search(r"v?\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?", out)
+                if m:
+                    return m.group(0)
+        except Exception:
+            continue
+    return "ok"
 
 
 @dataclass
@@ -2330,6 +2801,9 @@ class Button:
     x2: int
     y: int
     action: str
+
+
+RIGHT_TABS = ("overview", "diag", "logs", "settings")
 
 
 class UI:
@@ -2349,6 +2823,7 @@ class UI:
         self.app = False
         self.busy: str | None = None
         self.busy_frame = 0
+        self.ping_busy = False
         self.msg = ""
         self.msg_kind = "info"
         self.msg_at = 0.0
@@ -2356,10 +2831,30 @@ class UI:
         self.input_text = ""
         self.lang = load_lang()
         self.buttons: list[Button] = []
+        self.tab_buttons: list[Button] = []
         self.q: Queue = Queue()
         self.last_state = 0.0
         self.last_appcheck = 0.0
         self.last_reload = 0.0
+        self.last_diag = 0.0
+        self.last_click_at = 0.0
+        self.last_click_idx = -1
+
+        # OwerStudio-inspired multi-pane state
+        self.focus = "list"          # "list" | "right"
+        self.right_tab = "overview"  # "overview" | "diag" | "logs" | "settings"
+        self.narrow_show_right = False
+        self.search_mode = False
+        self.search_query = ""
+        self.log_source = "core"     # "core" | "tun" | "both"
+        self.log_follow = True
+        self.log_scroll = 0
+        self.set_cursor = 0
+        self.diag_cache: dict = {}
+        self.log_lines_cache: list[tuple[str, str]] = []
+        self.health_cache: dict | None = None
+        self.pool_servers: list[dict] = []
+
         self._reload(initial=True)
         if self.state["connected"] and DISABLED.exists():
             try:
@@ -2367,24 +2862,49 @@ class UI:
             except OSError:
                 pass
 
-    # -- data
+    # -- data & filtering
+
+    def _filtered_profiles(self) -> list[dict]:
+        q = self.search_query.strip().casefold()
+        if not q:
+            return list(self.profiles)
+        return [
+            p for p in self.profiles
+            if q in profile_name(p).casefold()
+            or q in profile_type(p).casefold()
+            or q in profile_endpoint(p).casefold()
+        ]
+
+    def _selected(self) -> dict | None:
+        vis = self._filtered_profiles()
+        if vis and 0 <= self.cursor < len(vis):
+            return vis[self.cursor]
+        return None
+
+    def _clamp_cursor(self) -> None:
+        vis = self._filtered_profiles()
+        if not vis:
+            self.cursor = 0
+            self.top = 0
+        else:
+            self.cursor = max(0, min(self.cursor, len(vis) - 1))
 
     def _reload(self, initial: bool = False) -> None:
         try:
+            prev_id = self._selected().get("id") if (not initial and self._selected()) else None
             store = load_store()
             self.settings = load_settings()
             self.store = store
             self.profiles = list(store.get("profiles") or [])
             self.active = store.get("active") or None
+            vis = self._filtered_profiles()
+            ids = [p.get("id") for p in vis]
             if initial:
                 running = read_status(self.settings)["profile_id"]
                 target = running or self.active
-                ids = [p.get("id") for p in self.profiles]
                 self.cursor = ids.index(target) if target in ids else 0
             else:
-                ids = [p.get("id") for p in self.profiles]
-                current = self.profiles[self.cursor].get("id") if self.profiles and self.cursor < len(self.profiles) else None
-                self.cursor = ids.index(current) if current in ids else max(0, min(self.cursor, len(self.profiles) - 1))
+                self.cursor = ids.index(prev_id) if prev_id in ids else max(0, min(self.cursor, len(vis) - 1))
         except Exception as exc:
             self._say(str(exc), "err")
         self._refresh()
@@ -2394,12 +2914,60 @@ class UI:
         now = time.monotonic()
         if now - self.last_state > 0.8:
             self.state = read_status(self.settings)
+            self._refresh_runtime_telemetry()
             self.last_state = now
         if now - self.last_appcheck > 4:
             self.app = bool(app_pids())
             self.last_appcheck = now
+        if now - self.last_diag > 2.5 or not self.diag_cache:
+            self._refresh_diag_cache()
+            self.last_diag = now
         if self.state["connected"] and (not self.ip or now - self.ip_at > 12) and not self.ip_busy:
             self._request_ip()
+
+    def _refresh_runtime_telemetry(self) -> None:
+        try:
+            if STATUS.exists() and time.time() - STATUS.stat().st_mtime < 15:
+                data = json.loads(STATUS.read_text(encoding="utf-8"))
+                self.pool_servers = list(data.get("servers") or [])
+            else:
+                self.pool_servers = []
+        except Exception:
+            self.pool_servers = []
+        core_log = RUNTIME / "wisteria-tui-core.log"
+        tun_log = RUNTIME / "wisteria-tui-tun.log"
+        core_tail = _read_log_tail(core_log, 200).splitlines()
+        self.health_cache = parse_wisteria_health_line(core_tail) if self.state["connected"] else None
+        if self.log_source == "core":
+            lines = [("core", l) for l in core_tail]
+        elif self.log_source == "tun":
+            lines = [("tun", l) for l in _read_log_tail(tun_log, 200).splitlines()]
+        else:
+            lines = ([("core", l) for l in core_tail[-100:]]
+                     + [("tun", l) for l in _read_log_tail(tun_log, 100).splitlines()])
+        self.log_lines_cache = lines
+
+    def _refresh_diag_cache(self) -> None:
+        wbin = find_core(CORE_WISTERIA, self.settings)
+        sbin = singbox_binary(self.settings)
+        xbin = find_core("xray", self.settings)
+        prev_ver = self.diag_cache.get("vers", {})
+        if not prev_ver:
+            prev_ver = {
+                "wisteria": probe_version_short(wbin),
+                "singbox": probe_version_short(sbin),
+                "xray": probe_version_short(xbin),
+            }
+        self.diag_cache = {
+            "wbin": wbin,
+            "sbin": sbin,
+            "xbin": xbin,
+            "vers": prev_ver,
+            "tun_err": tun_cap_error(sbin) if sbin else "sing-box не найден",
+            "dev_err": _tun_device_error(),
+            "ipv6": host_ipv6_enabled(),
+            "dns_warn": tun_dns_leak_warning(),
+        }
 
     def _request_ip(self) -> None:
         self.ip_busy = True
@@ -2407,6 +2975,21 @@ class UI:
 
         def work() -> None:
             self.q.put(("ip", exit_ip(settings)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _run_ping(self, targets: list[dict]) -> None:
+        if self.ping_busy or not targets:
+            return
+        self.ping_busy = True
+
+        def work() -> None:
+            results: dict[str, int] = {}
+            for p in targets:
+                pid = str(p.get("id") or "")
+                if pid:
+                    results[pid] = ping_profile(p)
+            self.q.put(("ping", results))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -2437,7 +3020,7 @@ class UI:
                 return
             hint = tun_cap_error(singbox)
             if hint:
-                self._say(hint, "err")
+                self._say(hint.splitlines()[0], "err")
                 return
         settings["tun_enabled"] = enabled
         try:
@@ -2446,17 +3029,107 @@ class UI:
             self._say(f"settings.json: {exc}", "err")
             return
         self.settings = settings
+        self._refresh_diag_cache()
+        if self.state["connected"] and not self.app and self.state.get("profile_id"):
+            p = find_profile(load_store(), str(self.state["profile_id"]))
+            if p is not None:
+                self._run_action(
+                    self.tr("busy_connect", name=profile_name(p)),
+                    "connect",
+                    self.tr("tun_on" if enabled else "tun_off"),
+                    profile=p,
+                )
+                return
         if self.state["connected"]:
             self._say(self.tr("msg_tun_on" if enabled else "msg_tun_off"))
         else:
-            self._say(self.tr("tun_on" if enabled else "tun_off"),
-                      "ok" if enabled else "info")
+            self._say(self.tr("tun_on" if enabled else "tun_off"), "ok" if enabled else "info")
         self._refresh()
 
-    def _selected(self) -> dict | None:
-        if self.profiles and 0 <= self.cursor < len(self.profiles):
-            return self.profiles[self.cursor]
-        return None
+    def _cycle_profile_preset(self, p: dict) -> None:
+        if profile_type(p) != VS:
+            return
+        order = ("fast", "balance", "stealth")
+        cur = str((p.get("fields") or {}).get("preset") or self.settings.get("wisteria_preset") or "stealth")
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "stealth"
+        store = load_store()
+        for item in store.get("profiles") or []:
+            if item.get("id") == p.get("id"):
+                fields = dict(item.get("fields") or {})
+                fields["preset"] = nxt
+                item["fields"] = fields
+                break
+        if not self.app:
+            save_store(store)
+        self._reload()
+        self._say(self.tr("msg_preset", name=profile_name(p), preset=nxt), "ok")
+
+    def _settings_items(self) -> list[tuple[str, str, str]]:
+        s = self.settings
+        ru = self.lang == "ru"
+        return [
+            ("tun_enabled", "Режим TUN (весь трафик)" if ru else "TUN mode (system-wide)", "bool"),
+            ("tun_stack", "Стек TUN" if ru else "TUN stack", "enum"),
+            ("tun_strict_route", "Строгий маршрут (strict_route)" if ru else "Strict route", "bool"),
+            ("bypass_ru", "Обход РФ (bypass_ru)" if ru else "Bypass RU (bypass_ru)", "bool_inv"),
+            ("bypass_lan", "Локальная сеть напрямую" if ru else "Bypass LAN", "bool"),
+            ("wisteria_preset", "Пресет Wisteria по умолчанию" if ru else "Default Wisteria preset", "enum"),
+            ("local_port", "Порт SOCKS/Mixed" if ru else "Local SOCKS port", "int"),
+            ("remote_dns", "Удалённый DNS" if ru else "Remote DNS", "str"),
+            ("route_direct", "Напрямую (route_direct)" if ru else "Direct routes", "str"),
+            ("route_block", "Блокировать (route_block)" if ru else "Blocked routes", "str"),
+            ("quiet_health", "Тихий health [эксп.]" if ru else "Quiet health [exp]", "bool"),
+            ("intls_shaping", "Дробление старта TLS [эксп.]" if ru else "Intls shaping [exp]", "bool"),
+            ("tls_fingerprint", "TLS-отпечаток [эксп.]" if ru else "TLS fingerprint [exp]", "enum"),
+        ]
+
+    def _setting_value_str(self, key: str) -> str:
+        s = self.settings
+        if key == "bypass_ru":
+            return "ON" if not s.get("no_bypass_ru") else "OFF"
+        if key in ("tun_enabled", "tun_strict_route", "bypass_lan", "quiet_health", "intls_shaping"):
+            return "ON" if s.get(key) else "OFF"
+        if key == "tun_stack":
+            return str(s.get("tun_stack") or "mixed")
+        if key == "wisteria_preset":
+            return str(s.get("wisteria_preset") or "stealth")
+        if key == "local_port":
+            return str(local_port(s))
+        if key == "tls_fingerprint":
+            return str(s.get("tls_fingerprint") or "auto (firefox_120)")
+        return str(s.get(key) or "—")
+
+    def _activate_setting(self, delta: int = 1) -> None:
+        items = self._settings_items()
+        if not items:
+            return
+        key, label, kind = items[self.set_cursor % len(items)]
+        s = load_settings()
+        if kind == "bool":
+            if key == "tun_enabled":
+                self._toggle_tun()
+                return
+            s[key] = not bool(s.get(key))
+        elif kind == "bool_inv":
+            s["no_bypass_ru"] = not bool(s.get("no_bypass_ru"))
+        elif kind == "enum":
+            choices = {
+                "tun_stack": ("mixed", "gvisor", "system"),
+                "wisteria_preset": ("fast", "balance", "stealth"),
+                "tls_fingerprint": KNOWN_TLS_FINGERPRINTS,
+            }[key]
+            cur = str(s.get(key) or choices[0])
+            idx = (choices.index(cur) + delta) % len(choices) if cur in choices else 0
+            s[key] = choices[idx]
+        else:
+            cur_val = str(local_port(s)) if key == "local_port" else str(s.get(key) or "")
+            self.modal = {"kind": "setting_input", "key": key, "val_kind": kind, "text": label}
+            self.input_text = cur_val
+            return
+        save_settings(s)
+        self.settings = s
+        self._refresh_diag_cache()
+        self._say(self.tr("msg_setting_saved", k=key, v=self._setting_value_str(key)), "ok")
 
     def _run_action(self, label: str, fn: str, ok: str, profile: dict | None = None) -> None:
         if self.busy:
@@ -2524,6 +3197,19 @@ class UI:
                 self.ip = payload
                 self.ip_busy = False
                 self.ip_at = time.monotonic()
+            elif kind == "ping":
+                self.ping_busy = False
+                ok_cnt = sum(1 for v in payload.values() if v > 0)
+                if not self.app:
+                    store = load_store()
+                    for item in store.get("profiles") or []:
+                        if item.get("id") in payload:
+                            item["latency_ms"] = payload[item["id"]]
+                    save_store(store)
+                for item in self.profiles:
+                    if item.get("id") in payload:
+                        item["latency_ms"] = payload[item["id"]]
+                self._say(self.tr("msg_pinged", ok=ok_cnt, total=len(payload)), "ok" if ok_cnt else "warn")
             elif kind == "ok":
                 self.busy = None
                 self._say(payload, "ok")
@@ -2539,7 +3225,7 @@ class UI:
                 self.busy = None
                 self._say(payload, "err")
 
-    # -- drawing
+    # -- drawing helpers
 
     def _put(self, y: int, x: int, text: str, attr: int = 0, limit: int | None = None) -> None:
         h, w = self.scr.getmaxyx()
@@ -2561,135 +3247,392 @@ class UI:
         except curses.error:
             return 0
 
-    def _draw(self) -> None:
-        self.scr.erase()
-        h, w = self.scr.getmaxyx()
-        if not self.modal:
-            try:
-                curses.curs_set(0)
-            except curses.error:
-                pass
-        if h < 14 or w < 64:
-            self._put(0, 0, self.tr("too_small"), self._cp(CP_WARN))
-            return
+    def _draw_logo3d(self, top: int, left: int, text: str) -> tuple[int, int]:
+        face = _compact_logo_lines(text)
+        side = _shade_logo_lines(face, "▓")
+        shadow = _shade_logo_lines(face, "▒")
+        height = len(face)
+        width = max((len(line) for line in face), default=0)
+        for row, line in enumerate(shadow):
+            self._put(top + 2 + row, left + 2, line, self._cp(CP_DEEP_VIOLET) | curses.A_BOLD)
+        for row, line in enumerate(side):
+            self._put(top + 1 + row, left + 1, line, self._cp(CP_VIOLET) | curses.A_BOLD)
+        face_pairs = (CP_SILVER, CP_PALE_VIOLET, CP_SOFT_VIOLET, CP_VIOLET)
+        for row, line in enumerate(face):
+            self._put(top + row, left, line, self._cp(face_pairs[min(row, len(face_pairs) - 1)]) | curses.A_BOLD)
+        return height + 2, width + 2
+
+    def _draw_header(self, h: int, w: int) -> int:
+        st = self.state
         accent = self._cp(CP_ACCENT) | curses.A_BOLD
-        head = self._cp(CP_HEAD) | curses.A_BOLD
         muted = self._cp(CP_MUTED)
         warn = self._cp(CP_WARN) | curses.A_BOLD
-        err = self._cp(CP_ERR) | curses.A_BOLD
-        text = self._cp(CP_TEXT)
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
 
-        self._put(0, 1, " WISTERIA", accent)
-        count = len(self.profiles)
-        avail, name_w, ep_w = table_widths(w, count)
-        if self.app:
-            right = self.tr("app_warn")
-            right_attr = warn
-        else:
-            right = "wisteria-app · terminal"
-            right_attr = muted
-        self._put(0, max(11, 1 + avail - len(right)), right, right_attr)
+        big_logo = h >= 22 and w >= 94
+        if big_logo:
+            logo_h, logo_w = self._draw_logo3d(0, 2, "WISTERIA")
+            rx = min(w - 42, logo_w + 6)
+            if rx > logo_w + 2:
+                self._put(0, rx, f"wisteria-app terminal · {TUI_VERSION}", muted)
+                if self.app:
+                    self._put(1, rx, self.tr("app_warn"), warn)
+                elif st["connected"]:
+                    badge = f" ● CONNECTED "
+                    self._put(1, rx, badge, self._cp(CP_OK_BADGE) | curses.A_BOLD)
+                    prof = find_profile(self.store, st["profile_id"] or "")
+                    info = f" {profile_name(prof) if prof else ''} · {st.get('engine') or ''}"
+                    self._put(1, rx + len(badge) + 1, info, soft)
+                else:
+                    self._put(1, rx, f" ○ {self.tr('vpn_off')} ", muted)
+                tun_badge = f" [TUN: {'UP' if st.get('tun') else ('ARMED' if self.settings.get('tun_enabled') else 'OFF')}] "
+                tun_attr = self._cp(CP_TUN_BADGE) | curses.A_BOLD if (st.get("tun") or self.settings.get("tun_enabled")) else muted
+                self._put(2, rx, tun_badge, tun_attr)
+                if st["connected"]:
+                    tele = f"exit {self.ip or '…'} · socks :{local_port(self.settings)}"
+                    if st["rtt"]:
+                        tele += f" · rtt {st['rtt']}ms"
+                    if self.health_cache:
+                        tele += f" · loss {self.health_cache['loss']}%"
+                    self._put(2, rx + len(tun_badge) + 1, tele, muted)
+                else:
+                    self._put(2, rx + len(tun_badge) + 1, f"SOCKS :{local_port(self.settings)} · preset {self.settings.get('wisteria_preset') or 'stealth'}", muted)
+                if self.busy or self.ping_busy:
+                    spin = "|/-\\"[self.busy_frame % 4]
+                    msg = self.busy or self.tr("busy_ping")
+                    self._put(3, rx, f"{spin} {msg}…", warn)
+            body_top = max(5, logo_h)
+            self._put(body_top - 1, 1, "─" * max(1, w - 2), self._cp(CP_BORDER))
+            return body_top
 
-        st = self.state
-        dot = "●" if st["connected"] else "○"
-        state = "CONNECTED" if st["connected"] else "OFF"
-        col = accent if st["connected"] else muted
-        self._put(1, 1, dot, col)
-        self._put(1, 3, state, col)
-        x = 3 + len(state) + 2
-        if self.busy:
-            spinner = "|/-\\"[self.busy_frame % 4]
-            self._put(1, x, f"{spinner} {self.busy}…", warn)
+        self._put(0, 1, "◆ WISTERIA", soft)
+        right = self.tr("app_warn") if self.app else f"{TUI_VERSION}"
+        self._put(0, max(13, w - 1 - len(right)), right, warn if self.app else muted)
+        dot = "● CONNECTED" if st["connected"] else "○ OFF"
+        self._put(1, 1, dot, accent if st["connected"] else muted)
+        if self.busy or self.ping_busy:
+            spin = "|/-\\"[self.busy_frame % 4]
+            self._put(1, 14, f"{spin} {self.busy or self.tr('busy_ping')}…", warn)
         elif st["connected"]:
             prof = find_profile(self.store, st["profile_id"] or "")
-            bits = []
-            if prof:
-                bits.append(profile_name(prof))
-                bits.append(profile_type(prof))
-            bits.append(self.tr("tun_on") if st.get("tun") else self.tr("tun_off"))
-            bits.append(f"exit {self.ip or '…'}")
+            tstr = self.tr("tun_on") if st.get("tun") else self.tr("tun_off")
+            bits = [profile_name(prof) if prof else "", tstr, f"exit {self.ip or '…'}"]
             if st["rtt"]:
-                bits.append(f"rtt {st['rtt']} ms")
-            if st["pid"] and w >= 100:
-                bits.append(f"pid {st['pid']}")
-            self._put(1, x, " · ".join(bits), muted)
+                bits.append(f"rtt {st['rtt']}ms")
+            self._put(1, 14, " · ".join(x for x in bits if x), muted)
         else:
             tun_state = self.tr("tun_on") if st.get("tun") else (
-                self.tr("tun_pending") if self.settings.get("tun_enabled")
-                else self.tr("tun_off"))
-            self._put(1, x, f"{self.tr('vpn_off')} · {tun_state}", muted)
+                self.tr("tun_pending") if self.settings.get("tun_enabled") else self.tr("tun_off"))
+            self._put(1, 14, f"{self.tr('vpn_off')} · {tun_state}", muted)
+        return 2
+
+    def _draw_list_pane(self, top: int, bottom: int, left: int, width: int) -> None:
+        vis = self._filtered_profiles()
+        self._clamp_cursor()
+        count = len(vis)
+        st = self.state
+        focused = self.focus == "list"
+        head_attr = self._cp(CP_SOFT_VIOLET if focused else CP_MUTED) | curses.A_BOLD
+        title = f" PROFILES ({count}/{len(self.profiles)})"
+        if self.search_mode or self.search_query:
+            sdisp = f"/{self.search_query}{'▏' if self.search_mode else ''}"
+            self._put(top, left, title, head_attr)
+            self._put(top, left + len(title) + 2, sdisp, self._cp(CP_WARN) | curses.A_BOLD, max(4, width - len(title) - 3))
+        else:
+            self._put(top, left, title, head_attr)
+            hint = self.tr("search_empty")
+            if width > len(title) + len(hint) + 4:
+                self._put(top, left + width - len(hint) - 1, hint, self._cp(CP_MUTED))
 
         num_w = max(2, len(str(max(1, count))))
-        header = (f"  {self.tr('col_num'):>{num_w}}   {self.tr('col_name'):<{name_w}} "
-                  f"{self.tr('col_type'):<9} {self.tr('col_addr'):<{ep_w}} "
-                  f"{self.tr('col_ping'):>7}")
-        self._put(2, 1, header[:avail].ljust(avail), head)
+        name_w = max(10, min(26, (width - 28) // 2))
+        ep_w = max(10, width - num_w - name_w - 23)
+        col_hdr = (f" {self.tr('col_num'):>{num_w}}  {self.tr('col_name'):<{name_w}} "
+                   f"{self.tr('col_type'):<8} {self.tr('col_addr'):<{ep_w}} {self.tr('col_ping'):>6}")
+        self._put(top + 1, left, col_hdr[:width].ljust(width), self._cp(CP_HEAD) | curses.A_BOLD)
 
-        y = 4
-        footer = h - 5
-        visible = max(1, footer - y)
+        row_y = top + 3
+        visible = max(1, bottom - row_y)
         if self.cursor < self.top:
             self.top = self.cursor
         if self.cursor >= self.top + visible:
             self.top = self.cursor - visible + 1
         self.top = max(0, min(self.top, max(0, count - visible)))
 
-        sep = "─" * avail
-        above = self.top
-        below = max(0, count - (self.top + visible))
+        sep = "─" * max(1, width - 1)
+        above, below = self.top, max(0, count - (self.top + visible))
         if above or below:
-            tag = " " + " ".join(x for x in (f"↑{above}" if above else "",
-                                             f"↓{below}" if below else "") if x) + " "
-            sep = (sep[:max(0, avail - len(tag))] + tag)[:avail]
-        self._put(3, 1, sep, muted)
+            tag = " " + " ".join(x for x in (f"↑{above}" if above else "", f"↓{below}" if below else "") if x) + " "
+            sep = (sep[:max(0, width - 1 - len(tag))] + tag)[:width - 1]
+        self._put(top + 2, left, sep, self._cp(CP_BORDER))
 
         for idx in range(self.top, min(count, self.top + visible)):
-            p = self.profiles[idx]
-            selected = idx == self.cursor
+            p = vis[idx]
+            sel = idx == self.cursor
             running = st["connected"] and p.get("id") == st["profile_id"]
-            status = "●" if running else ("◉" if p.get("id") == self.active else "○")
-            line = table_row(selected, idx + 1, status, profile_name(p),
-                             profile_type(p), profile_endpoint(p),
-                             latency_text(p), num_w, name_w, ep_w, avail)
-            attr = curses.A_REVERSE | curses.A_BOLD if selected else text
-            self._put(y, 1, line, attr, avail)
-            y += 1
-        if not self.profiles:
-            self._put(y, 1, self.tr("empty"), muted)
+            dot = "●" if running else ("◉" if p.get("id") == self.active else "○")
+            lat = profile_latency(p)
+            ping_s = latency_text(p)
+            prefix = f" {idx + 1:>{num_w}} {dot}"
+            mid = f"{cut_text(profile_name(p), name_w):<{name_w}} {cut_text(profile_type(p), 8):<8} {cut_text(profile_endpoint(p), ep_w):<{ep_w}} "
+            if sel:
+                row_attr = self._cp(CP_SELECTED) | curses.A_BOLD
+                full = f"{prefix} {mid}{ping_s:>6}"
+                self._put(row_y, left, full[:width - 1].ljust(width - 1), row_attr, width - 1)
+            else:
+                dot_attr = self._cp(CP_ACCENT if running else (CP_SOFT_VIOLET if p.get("id") == self.active else CP_MUTED))
+                self._put(row_y, left, f" {idx + 1:>{num_w}} ", self._cp(CP_MUTED))
+                self._put(row_y, left + len(f" {idx + 1:>{num_w}} "), dot, dot_attr | curses.A_BOLD)
+                self._put(row_y, left + len(prefix) + 1, mid, self._cp(CP_TEXT), max(1, width - len(prefix) - 9))
+                if lat is not None and lat > 0:
+                    p_attr = self._cp(CP_ACCENT if lat <= 80 else (CP_WARN if lat <= 220 else CP_ERR))
+                elif lat is not None and lat < 0:
+                    p_attr = self._cp(CP_ERR)
+                else:
+                    p_attr = self._cp(CP_MUTED)
+                px = left + width - 7
+                if px > left + len(prefix) + 2:
+                    self._put(row_y, px, f"{ping_s:>6}", p_attr)
+            row_y += 1
+        if not vis:
+            msg = self.tr("no_matches") if self.search_query else self.tr("empty")
+            self._put(top + 4, left + 2, msg, self._cp(CP_MUTED), width - 3)
 
-        # buttons
-        self.buttons = []
-        by = h - 4
-        if w >= 80:
-            specs = [
-                (self.tr("btn_connect"), "connect"),
-                (self.tr("btn_disconnect"), "disconnect"),
-                (self.tr("btn_tun"), "tun"),
-                (self.tr("btn_add"), "add"),
-                (self.tr("btn_refresh"), "refresh"),
-                (self.tr("btn_quit"), "quit"),
-            ]
+    def _draw_right_tabs(self, top: int, left: int, width: int) -> None:
+        self.tab_buttons = []
+        bx = left + 1
+        labels = {
+            "overview": self.tr("tab_overview"),
+            "diag": self.tr("tab_diag"),
+            "logs": self.tr("tab_logs"),
+            "settings": self.tr("tab_settings"),
+        }
+        for idx, tid in enumerate(RIGHT_TABS, 1):
+            txt = f" {labels[tid]} "
+            if bx + len(txt) >= left + width:
+                break
+            active = self.right_tab == tid
+            if active:
+                attr = self._cp(CP_SELECTED if self.focus == "right" else CP_TUN_BADGE) | curses.A_BOLD
+            else:
+                attr = self._cp(CP_MUTED)
+            self._put(top, bx, txt, attr)
+            self.tab_buttons.append(Button(bx, bx + len(txt) - 1, top, f"tab:{tid}"))
+            bx += len(txt) + 1
+        self._put(top + 1, left, "─" * max(1, width - 1), self._cp(CP_BORDER))
+
+    def _draw_right_overview(self, top: int, bottom: int, left: int, width: int) -> None:
+        p = self._selected()
+        y = top
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
+        muted = self._cp(CP_MUTED)
+        text = self._cp(CP_TEXT)
+        accent = self._cp(CP_ACCENT) | curses.A_BOLD
+        warn = self._cp(CP_WARN) | curses.A_BOLD
+
+        self._put(y, left + 1, "PROFILE DETAILS", soft, width - 2)
+        y += 1
+        if p is None:
+            self._put(y, left + 1, self.tr("msg_no_profile"), muted, width - 2)
+            return
+        f = p.get("fields") or {}
+        pt = profile_type(p)
+        preset = f.get("preset") or self.settings.get("wisteria_preset") or "stealth"
+        rows: list[tuple[str, str, int]] = [
+            ("Name", profile_name(p), text),
+            ("Proto", pt, soft),
+            ("Endpoint", profile_endpoint(p), text),
+            ("Ping", latency_text(p), accent if (profile_latency(p) or 999) <= 80 else text),
+        ]
+        if pt == VS:
+            tr_str = "tls" if p.get("transport") == "tls" else "tcp"
+            if p.get("tls_sni"):
+                tr_str += f" (sni {p['tls_sni']})"
+            rows.append(("Transport", tr_str, text))
+            rows.append(("Preset [v]", preset, soft))
+            if f.get("pow"):
+                rows.append(("PoW", f"difficulty {f['pow']}", warn))
+            obf_bits = []
+            if f.get("min_pad"):
+                obf_bits.append(f"pad {f['min_pad']}-{f.get('max_pad') or f['min_pad']}")
+            if f.get("jitter_us"):
+                obf_bits.append(f"jitter {_jitter_micro_to_ms(str(f['jitter_us'])) or f['jitter_us']}ms")
+            if obf_bits:
+                rows.append(("Obfuscate", ", ".join(obf_bits), muted))
+            rows.append(("Key", "full link" if p.get("client_priv") and not p.get("invite") else "invite / local keypair", muted))
         else:
-            specs = [
-                (self.tr("btn_on"), "connect"),
-                (self.tr("btn_off"), "disconnect"),
-                (self.tr("btn_tun"), "tun"),
-                (self.tr("btn_add"), "add"),
-                (self.tr("btn_refresh"), "refresh"),
-                (self.tr("btn_quit"), "quit"),
-            ]
-        specs.append((self.lang.upper(), "lang"))
+            if f.get("sni"):
+                rows.append(("SNI", str(f["sni"]), text))
+            if f.get("transport"):
+                rows.append(("Transport", str(f["transport"]), text))
+
+        for k, v, col in rows:
+            if y >= bottom - 2:
+                break
+            self._put(y, left + 1, f"{k:<10} ", muted, 11)
+            self._put(y, left + 12, str(v), col, max(1, width - 13))
+            y += 1
+
+        y += 1
+        if y >= bottom:
+            return
+        st = self.state
+        self._put(y, left + 1, "TUNNEL TELEMETRY", soft, width - 2)
+        y += 1
+        trows = [
+            ("State", "CONNECTED" if st["connected"] else "DISCONNECTED", accent if st["connected"] else muted),
+            ("TUN", f"{TUN_IFACE} ({'UP' if st.get('tun') else 'DOWN'}) · cfg {'ON' if self.settings.get('tun_enabled') else 'OFF'}", accent if st.get("tun") else muted),
+            ("Exit IP", self.ip or "—", text),
+        ]
+        if self.health_cache:
+            trows.append(("Health", f"rtt {self.health_cache['rtt']}ms · loss {self.health_cache['loss']}% · pings {self.health_cache['pings']}", accent))
+        for k, v, col in trows:
+            if y >= bottom:
+                break
+            self._put(y, left + 1, f"{k:<10} ", muted, 11)
+            self._put(y, left + 12, v, col, max(1, width - 13))
+            y += 1
+
+        if self.pool_servers and y + 1 < bottom:
+            y += 1
+            self._put(y, left + 1, "SERVER POOL", soft, width - 2)
+            y += 1
+            for srv in self.pool_servers:
+                if y >= bottom:
+                    break
+                up = bool(srv.get("Reachable"))
+                ep = str(srv.get("Endpoint") or "?")
+                rtt = srv.get("RTTMs") or "—"
+                dot = "●" if up else "×"
+                self._put(y, left + 1, f"{dot} {ep:<24} rtt={rtt}ms", accent if up else self._cp(CP_ERR), width - 2)
+                y += 1
+
+    def _draw_right_diag(self, top: int, bottom: int, left: int, width: int) -> None:
+        dc = self.diag_cache
+        y = top
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
+        accent = self._cp(CP_ACCENT) | curses.A_BOLD
+        err = self._cp(CP_ERR) | curses.A_BOLD
+        muted = self._cp(CP_MUTED)
+        text = self._cp(CP_TEXT)
+        vers = dc.get("vers") or {}
+
+        rows: list[tuple[str, str, int]] = [
+            ("CORES", "", soft),
+            ("wisteria", f"{vers.get('wisteria', '—')}  {dc.get('wbin') or 'MISSING'}", accent if dc.get("wbin") else err),
+            ("sing-box", f"{vers.get('singbox', '—')}  {dc.get('sbin') or 'MISSING'}", accent if dc.get("sbin") else err),
+            ("xray", f"{vers.get('xray', '—')}  {dc.get('xbin') or 'not installed'}", text if dc.get("xbin") else muted),
+            ("", "", muted),
+            ("TUN PREFLIGHT", "", soft),
+            ("CAP_NET_ADM", "OK (+ep)" if not dc.get("tun_err") else str(dc["tun_err"]).splitlines()[0], accent if not dc.get("tun_err") else err),
+            ("/dev/net/tun", "OK (rw)" if not dc.get("dev_err") else str(dc["dev_err"]), accent if not dc.get("dev_err") else err),
+            ("IPv6 stack", "enabled (fdfe::/126 active)" if dc.get("ipv6") else "disabled (IPv4 only)", text),
+            ("DNS (resolved)", str(dc["dns_warn"]) if dc.get("dns_warn") else "OK (no leak detected)", err if dc.get("dns_warn") else accent),
+            ("Adapter", f"{TUN_IFACE}: {'UP' if self.state.get('tun') else 'DOWN'}", accent if self.state.get("tun") else muted),
+            ("", "", muted),
+            ("SHARED PATHS", "", soft),
+            ("Config", str(CFG), muted),
+            ("Core log", str(RUNTIME / "wisteria-tui-core.log"), muted),
+            ("TUN log", str(RUNTIME / "wisteria-tui-tun.log"), muted),
+        ]
+        for k, v, col in rows:
+            if y >= bottom:
+                break
+            if not k and not v:
+                y += 1
+                continue
+            if not v:
+                self._put(y, left + 1, k, col, width - 2)
+            else:
+                self._put(y, left + 1, f"{k:<12} ", muted, 13)
+                self._put(y, left + 14, v, col, max(1, width - 15))
+            y += 1
+
+    def _draw_right_logs(self, top: int, bottom: int, left: int, width: int) -> None:
+        muted = self._cp(CP_MUTED)
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
+        bar = f" src={self.log_source} [c] · follow={'ON' if self.log_follow else 'OFF'} [f] · clear [C]"
+        self._put(top, left, bar, soft, width - 1)
+        rows = self.log_lines_cache
+        view_h = max(1, bottom - (top + 1))
+        max_scroll = max(0, len(rows) - view_h)
+        if self.log_follow:
+            self.log_scroll = max_scroll
+        else:
+            self.log_scroll = max(0, min(self.log_scroll, max_scroll))
+        y = top + 1
+        for src, line in rows[self.log_scroll:self.log_scroll + view_h]:
+            kind = classify_log_line(line)
+            col = {
+                "ok": self._cp(CP_ACCENT),
+                "blocked": self._cp(CP_ERR) | curses.A_BOLD,
+                "err": self._cp(CP_ERR),
+                "warn": self._cp(CP_WARN),
+            }.get(kind, self._cp(CP_TEXT))
+            prefix = f"[{src[0]}] " if self.log_source == "both" else ""
+            self._put(y, left + 1, prefix + line, col, width - 2)
+            y += 1
+        if not rows:
+            self._put(top + 2, left + 1, "(no log lines yet)", muted, width - 2)
+
+    def _draw_right_settings(self, top: int, bottom: int, left: int, width: int) -> None:
+        items = self._settings_items()
+        muted = self._cp(CP_MUTED)
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
+        hint = " ↑↓ select · ⏎/Space toggle/edit · ←→ cycle (Tab focuses)"
+        self._put(top, left, hint, muted, width - 1)
+        y = top + 2
+        focused = self.focus == "right"
+        for idx, (key, label, _kind) in enumerate(items):
+            if y >= bottom:
+                break
+            sel = focused and idx == (self.set_cursor % len(items))
+            val = self._setting_value_str(key)
+            label_w = max(14, width - 24)
+            line = f" {cut_text(label, label_w):<{label_w}}  {cut_text(val, 18):>18}"
+            if sel:
+                attr = self._cp(CP_SELECTED) | curses.A_BOLD
+                self._put(y, left + 1, line[:width - 2].ljust(width - 2), attr, width - 2)
+            else:
+                v_attr = self._cp(CP_ACCENT) if val == "ON" else (soft if key in ("tun_stack", "wisteria_preset") else self._cp(CP_TEXT))
+                self._put(y, left + 1, f" {cut_text(label, label_w):<{label_w}}  ", self._cp(CP_TEXT), label_w + 3)
+                self._put(y, left + 1 + label_w + 3, cut_text(val, 18), v_attr, 18)
+            y += 1
+
+    def _draw_footer(self, h: int, w: int) -> None:
+        self.buttons = []
+        st = self.state
+        by = h - 3
+        accent = self._cp(CP_ACCENT) | curses.A_BOLD
+        warn = self._cp(CP_WARN) | curses.A_BOLD
+        muted = self._cp(CP_MUTED)
+        soft = self._cp(CP_SOFT_VIOLET) | curses.A_BOLD
+        specs = [
+            (self.tr("btn_connect") if w >= 92 else self.tr("btn_on"), "connect"),
+            (self.tr("btn_disconnect") if w >= 92 else self.tr("btn_off"), "disconnect"),
+            (self.tr("btn_tun"), "tun"),
+            (self.tr("btn_ping"), "ping"),
+            (self.tr("btn_add"), "add"),
+            (self.tr("btn_logs"), "logs"),
+            (self.tr("btn_settings"), "settings"),
+            (self.tr("btn_refresh"), "refresh"),
+            (self.tr("btn_quit"), "quit"),
+            (self.lang.upper(), "lang"),
+        ]
         bx = 1
         for label, action in specs:
             txt = f"[{label}]" if action in ("tun", "lang") else f"[ {label} ]"
+            if bx + len(txt) >= w - 1:
+                break
+            attr = accent
             if action == "disconnect":
                 attr = warn
             elif action == "lang":
                 attr = muted
             elif action == "tun":
-                attr = accent if (st.get("tun") or self.settings.get("tun_enabled")) else muted
-            else:
-                attr = accent
+                attr = self._cp(CP_TUN_BADGE) | curses.A_BOLD if (st.get("tun") or self.settings.get("tun_enabled")) else muted
+            elif action in ("logs", "settings"):
+                attr = soft
             self._put(by, bx, txt, attr)
             self.buttons.append(Button(bx, bx + len(txt) - 1, by, action))
             bx += len(txt) + 1
@@ -2697,42 +3640,101 @@ class UI:
         if self.modal:
             self._draw_modal()
         else:
-            if w >= 100:
-                help_text = self.tr("help_full")
-            elif w >= 78:
-                help_text = self.tr("help_mid")
-            else:
-                help_text = self.tr("help_short")
-            self._put(h - 3, 1, help_text, muted)
+            help_text = self.tr("help_full" if w >= 110 else ("help_mid" if w >= 84 else "help_short"))
+            self._put(h - 2, 1, help_text, muted)
         if self.msg and time.monotonic() - self.msg_at < 8:
-            attr = {"ok": accent, "err": err, "info": muted}.get(self.msg_kind, muted)
-            self._put(h - 2, 1, self.msg, attr)
+            attr = {"ok": accent, "err": self._cp(CP_ERR) | curses.A_BOLD, "info": muted}.get(self.msg_kind, muted)
+            self._put(h - 1, 1, self.msg, attr)
+
+    def _draw(self) -> None:
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        if not self.modal and not self.search_mode:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+        if h < 14 or w < 64:
+            self._put(0, 0, self.tr("too_small"), self._cp(CP_WARN))
+            return
+
+        body_top = self._draw_header(h, w)
+        body_bottom = h - 4
+        split = w >= 104
+        if split:
+            left_w = max(46, int(w * 0.56))
+            right_x = left_w + 2
+            right_w = w - right_x - 1
+            self._draw_list_pane(body_top, body_bottom, 1, left_w)
+            for ry in range(body_top, body_bottom):
+                self._put(ry, left_w + 1, "│", self._cp(CP_BORDER))
+            self._draw_right_tabs(body_top, right_x, right_w)
+            self._draw_right_content(body_top + 2, body_bottom, right_x, right_w)
+        elif self.narrow_show_right:
+            self._draw_right_tabs(body_top, 1, w - 2)
+            self._draw_right_content(body_top + 2, body_bottom, 1, w - 2)
+        else:
+            self._draw_list_pane(body_top, body_bottom, 1, w - 2)
+            self.tab_buttons = []
+
+        self._draw_footer(h, w)
+
+    def _draw_right_content(self, top: int, bottom: int, left: int, width: int) -> None:
+        if self.right_tab == "diag":
+            self._draw_right_diag(top, bottom, left, width)
+        elif self.right_tab == "logs":
+            self._draw_right_logs(top, bottom, left, width)
+        elif self.right_tab == "settings":
+            self._draw_right_settings(top, bottom, left, width)
+        else:
+            self._draw_right_overview(top, bottom, left, width)
 
     def _draw_modal(self) -> None:
         m = self.modal or {}
         h, w = self.scr.getmaxyx()
-        if m.get("kind") == "input":
-            bw = min(w - 6, 100)
+        kind = m.get("kind")
+        if kind == "help":
+            lines = [
+                "↑↓ / j k      выбрать профиль или настройку",
+                "Enter / ⏎     подключить / переключить",
+                "Tab           переключить фокус (список ↔ правая панель)",
+                "/             поиск профиля (Esc — сбросить фильтр)",
+                "p / P         TCP-пинг выбранного / всех профилей",
+                "v             сменить пресет (fast / balance / stealth)",
+                "t             включить / выключить TUN-режим",
+                "i w o s       Обзор · Диагностика · Логи · Настройки",
+                "c / f / C     источник лога · auto-follow · очистить лог",
+                "a / x / r / l добавить · удалить · обновить · язык · q выход",
+            ] if self.lang == "ru" else [
+                "↑↓ / j k      move selection",
+                "Enter / ⏎     connect / toggle setting",
+                "Tab           switch focus (profiles <-> right pane)",
+                "/             filter profiles (Esc clears)",
+                "p / P         TCP ping selected / all profiles",
+                "v             cycle preset (fast / balance / stealth)",
+                "t             toggle TUN mode",
+                "i w o s       Overview · Diagnostics · Logs · Settings",
+                "c / f / C     log source · auto-follow · clear log",
+                "a / x / r / l add · delete · refresh · lang · q quit",
+            ]
+            bw = min(w - 4, 68)
+            bh = len(lines) + 5
+            x0, y0 = max(1, (w - bw) // 2), max(1, (h - bh) // 2)
+            self._draw_box(y0, x0, bw, bh, self.tr("modal_help_title"))
+            for idx, ln in enumerate(lines):
+                self._put(y0 + 2 + idx, x0 + 2, ln, self._cp(CP_TEXT), bw - 4)
+            self._put(y0 + bh - 2, x0 + 2, "Esc / ? / q", self._cp(CP_MUTED), bw - 4)
+            return
+
+        if kind in ("input", "setting_input"):
+            bw = min(w - 6, 96)
             bh = 9
-            title = self.tr("modal_add_title")
-            hints = self.tr("modal_add_keys")
-        else:
-            bw = min(w - 6, 86)
-            bh = 7
-            title = self.tr("modal_confirm_title")
-            hints = self.tr("modal_confirm_keys")
-        x0 = max(1, (w - bw) // 2)
-        y0 = max(2, (h - bh) // 2)
-        attr = self._cp(CP_ACCENT)
-        box = "┌" + "─" * (bw - 2) + "┐"
-        self._put(y0, x0, box, attr)
-        for i in range(1, bh - 1):
-            self._put(y0 + i, x0, "│", attr)
-            self._put(y0 + i, x0 + bw - 1, "│", attr)
-        self._put(y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", attr)
-        self._put(y0, x0 + 2, f" {title} ", self._cp(CP_HEAD) | curses.A_BOLD)
-        if m.get("kind") == "input":
-            self._put(y0 + 2, x0 + 2, self.tr("modal_add_hint"), self._cp(CP_MUTED), bw - 4)
+            title = self.tr("modal_add_title" if kind == "input" else "modal_setting_title")
+            hints = self.tr("modal_add_keys" if kind == "input" else "modal_setting_keys")
+            x0, y0 = max(1, (w - bw) // 2), max(2, (h - bh) // 2)
+            self._draw_box(y0, x0, bw, bh, title)
+            if kind == "input":
+                self._put(y0 + 2, x0 + 2, self.tr("modal_add_hint"), self._cp(CP_MUTED), bw - 4)
             self._put(y0 + 3, x0 + 2, str(m.get("text") or ""), self._cp(CP_TEXT), bw - 4)
             avail = max(1, bw - 4)
             shown = self.input_text[-avail:] if len(self.input_text) > avail else self.input_text
@@ -2742,16 +3744,29 @@ class UI:
                 curses.curs_set(1)
             except curses.error:
                 pass
-        else:
-            self._put(y0 + 2, x0 + 2, str(m.get("text") or ""), self._cp(CP_WARN) | curses.A_BOLD, bw - 4)
-        self._put(y0 + bh - 2, x0 + 2, hints, self._cp(CP_MUTED), bw - 4)
+            self._put(y0 + bh - 2, x0 + 2, hints, self._cp(CP_MUTED), bw - 4)
+            return
+
+        bw = min(w - 6, 86)
+        bh = 7
+        x0, y0 = max(1, (w - bw) // 2), max(2, (h - bh) // 2)
+        self._draw_box(y0, x0, bw, bh, self.tr("modal_confirm_title"))
+        self._put(y0 + 2, x0 + 2, str(m.get("text") or ""), self._cp(CP_WARN) | curses.A_BOLD, bw - 4)
+        self._put(y0 + bh - 2, x0 + 2, self.tr("modal_confirm_keys"), self._cp(CP_MUTED), bw - 4)
+
+    def _draw_box(self, y0: int, x0: int, bw: int, bh: int, title: str) -> None:
+        attr = self._cp(CP_SOFT_VIOLET)
+        self._put(y0, x0, "┌" + "─" * (bw - 2) + "┐", attr)
+        for i in range(1, bh - 1):
+            self._put(y0 + i, x0, "│" + " " * (bw - 2) + "│", attr)
+        self._put(y0 + bh - 1, x0, "└" + "─" * (bw - 2) + "┘", attr)
+        self._put(y0, x0 + 2, f" {title} ", self._cp(CP_PALE_VIOLET) | curses.A_BOLD, bw - 4)
 
     # -- input handling
 
     def _open_input(self) -> None:
         self.modal = {"kind": "input", "text": self.tr("modal_add_label")}
         self.input_text = ""
-        self.scr.timeout(200)
 
     def _open_confirm(self, kind: str, text: str, profile: dict | None = None,
                       payload: str | None = None) -> None:
@@ -2763,48 +3778,64 @@ class UI:
         self._open_confirm("disconnect", text)
 
     def _ask_connect(self, p: dict) -> None:
-        self._open_confirm("connect",
-                           self.tr("ask_connect", name=profile_name(p), type=profile_type(p)),
-                           p)
+        self._open_confirm("connect", self.tr("ask_connect", name=profile_name(p), type=profile_type(p)), p)
 
     def _ask_delete(self, p: dict) -> None:
         key = "ask_delete_app" if self.app else "ask_delete"
-        self._open_confirm("delete", self.tr(key, name=profile_name(p),
-                                             type=profile_type(p)), p)
+        self._open_confirm("delete", self.tr(key, name=profile_name(p), type=profile_type(p)), p)
 
     def _handle_modal_key(self, ch) -> None:
         m = self.modal or {}
-        if m.get("kind") == "input":
+        kind = m.get("kind")
+        if kind == "help":
+            if ch in ("\x1b", "?", "q", "Q", "\n", "\r", " "):
+                self.modal = None
+            return
+
+        if kind in ("input", "setting_input"):
             if ch == "\x1b":
                 self.modal = None
                 self.input_text = ""
             elif ch in ("\n", "\r"):
                 text = self.input_text.strip()
-                if text:
-                    if self.app:
-                        self._open_confirm("add", self.tr("ask_add_app"), payload=text)
+                if kind == "input":
+                    if text:
+                        if self.app:
+                            self._open_confirm("add", self.tr("ask_add_app"), payload=text)
+                        else:
+                            self._run_add(text)
                     else:
-                        self._run_add(text)
+                        self.modal = None
+                else:
+                    s = load_settings()
+                    key = m.get("key")
+                    if m.get("val_kind") == "int":
+                        if not text.isdigit() or not (1024 <= int(text) <= 65535):
+                            self._say("port: 1024..65535", "err")
+                            return
+                        s[key] = int(text)
+                    else:
+                        s[key] = text
+                    save_settings(s)
+                    self.settings = s
+                    self.modal = None
+                    self._say(self.tr("msg_setting_saved", k=key, v=text or "—"), "ok")
             elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
                 self.input_text = self.input_text[:-1]
-            elif ch == "\x15":  # Ctrl+U
+            elif ch == "\x15":
                 self.input_text = ""
-            elif ch == "\x17":  # Ctrl+W
+            elif ch == "\x17":
                 self.input_text = re.sub(r"\S+\s*$", "", self.input_text)
             elif isinstance(ch, str) and ch.isprintable() and len(ch) == 1:
                 if len(self.input_text) < 20000:
                     self.input_text += ch
             return
 
-        # confirm
         if ch in ("y", "Y"):
-            action = m.get("action")
-            prof = m.get("profile")
-            payload = m.get("payload")
+            action, prof, payload = m.get("action"), m.get("profile"), m.get("payload")
             self.modal = None
             if action == "disconnect":
-                self._run_action(self.tr("busy_disconnect"), "disconnect",
-                                 self.tr("msg_disconnected"))
+                self._run_action(self.tr("busy_disconnect"), "disconnect", self.tr("msg_disconnected"))
             elif action == "connect" and prof is not None:
                 self._run_action(self.tr("busy_connect", name=profile_name(prof)), "connect",
                                  self.tr("msg_connected", name=profile_name(prof)), profile=prof)
@@ -2821,20 +3852,44 @@ class UI:
         elif ch in ("n", "N", "\x1b"):
             self.modal = None
 
+    def _switch_right_tab(self, tab: str, focus_right: bool = False) -> None:
+        self.right_tab = tab
+        if focus_right:
+            self.focus = "right"
+            self.narrow_show_right = True
+
     def _click(self, x: int, y: int) -> None:
-        for b in self.buttons:
+        for b in self.buttons + self.tab_buttons:
             if b.y == y and b.x1 <= x <= b.x2:
                 self._button_action(b.action)
                 return
-        # click a profile row
-        start = 4
-        footer = self.scr.getmaxyx()[0] - 5
-        if start <= y < footer:
-            idx = self.top + (y - start)
-            if 0 <= idx < len(self.profiles):
-                self.cursor = idx
+        h, w = self.scr.getmaxyx()
+        body_top = 5 if (h >= 22 and w >= 94) else 2
+        row_start = body_top + 3
+        footer = h - 4
+        split = w >= 104
+        left_limit = max(46, int(w * 0.56)) if split else w - 1
+        if (not split and self.narrow_show_right) or (split and x > left_limit + 1):
+            self.focus = "right"
+            return
+        if row_start <= y < footer:
+            self.focus = "list"
+            vis = self._filtered_profiles()
+            idx = self.top + (y - row_start)
+            if 0 <= idx < len(vis):
+                now = time.monotonic()
+                if idx == self.last_click_idx and now - self.last_click_at < 0.45:
+                    self.cursor = idx
+                    self._button_action("connect")
+                else:
+                    self.cursor = idx
+                self.last_click_idx = idx
+                self.last_click_at = now
 
     def _button_action(self, action: str) -> None:
+        if action.startswith("tab:"):
+            self._switch_right_tab(action.split(":", 1)[1], focus_right=True)
+            return
         if self.busy:
             return
         if action == "quit":
@@ -2845,10 +3900,22 @@ class UI:
         if action == "add":
             self._open_input()
             return
+        if action == "logs":
+            self._switch_right_tab("logs", focus_right=True)
+            return
+        if action == "settings":
+            self._switch_right_tab("settings", focus_right=True)
+            return
+        if action == "ping":
+            p = self._selected()
+            if p is not None:
+                self._run_ping([p])
+            return
         if action == "refresh":
             self._reload()
             self.ip = None
             self.ip_at = 0.0
+            self._refresh_diag_cache()
             self._say(self.tr("msg_refreshed"))
             return
         p = self._selected()
@@ -2871,47 +3938,166 @@ class UI:
             self._toggle_tun()
 
     def _handle_key(self, ch) -> None:
+        if self.search_mode:
+            if ch == "\x1b":
+                self.search_mode = False
+                self.search_query = ""
+                self._clamp_cursor()
+            elif ch in ("\n", "\r"):
+                self.search_mode = False
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.search_query = self.search_query[:-1]
+                self._clamp_cursor()
+            elif ch == "\x15":
+                self.search_query = ""
+                self._clamp_cursor()
+            elif isinstance(ch, str) and ch.isprintable() and len(ch) == 1:
+                self.search_query += ch
+                self._clamp_cursor()
+            return
+
         if self.busy:
             if ch in ("q", "Q"):
                 self._say(self.tr("msg_busy"))
             return
         if ch in ("q", "Q"):
             raise SystemExit(0)
+        if ch == "?":
+            self.modal = {"kind": "help"}
+            return
+        if ch == "\t":
+            if self.scr.getmaxyx()[1] >= 104:
+                self.focus = "right" if self.focus == "list" else "list"
+            else:
+                self.narrow_show_right = not self.narrow_show_right
+                self.focus = "right" if self.narrow_show_right else "list"
+            return
+        if ch == "\x1b":
+            if self.narrow_show_right:
+                self.narrow_show_right = False
+                self.focus = "list"
+            elif self.search_query:
+                self.search_query = ""
+                self._clamp_cursor()
+            elif self.focus == "right":
+                self.focus = "list"
+            return
+        if ch == "/":
+            self.search_mode = True
+            self.narrow_show_right = False
+            self.focus = "list"
+            return
+        if ch in ("i", "I") or ch == curses.KEY_F1:
+            self._switch_right_tab("overview", focus_right=ch == curses.KEY_F1)
+            if ch in ("i", "I") and self.scr.getmaxyx()[1] < 104:
+                self.narrow_show_right = not self.narrow_show_right
+            return
+        if ch in ("w", "W") or ch == curses.KEY_F2:
+            self._switch_right_tab("diag", focus_right=True)
+            return
+        if ch in ("o", "O") or ch == curses.KEY_F3:
+            self._switch_right_tab("logs", focus_right=True)
+            return
+        if ch in ("s", "S") or ch == curses.KEY_F4:
+            self._switch_right_tab("settings", focus_right=True)
+            return
+        if ch == "[":
+            idx = (RIGHT_TABS.index(self.right_tab) - 1) % len(RIGHT_TABS)
+            self._switch_right_tab(RIGHT_TABS[idx], focus_right=True)
+            return
+        if ch == "]":
+            idx = (RIGHT_TABS.index(self.right_tab) + 1) % len(RIGHT_TABS)
+            self._switch_right_tab(RIGHT_TABS[idx], focus_right=True)
+            return
         if ch in ("l", "L"):
             self._toggle_lang()
             return
         if ch in ("t", "T"):
             self._toggle_tun()
             return
-        if ch in ("\x1b",):
+        if ch in ("a", "A", "+"):
+            self._open_input()
             return
-        if not self.profiles:
-            if ch in ("a", "A", "+"):
-                self._open_input()
+        if ch in ("r", "R"):
+            self._button_action("refresh")
+            return
+        if ch in ("d", "D"):
+            self._button_action("disconnect")
+            return
+        if ch == "p":
+            self._button_action("ping")
+            return
+        if ch == "P":
+            self._run_ping(self._filtered_profiles())
+            return
+        if ch in ("v", "V"):
+            p = self._selected()
+            if p is not None:
+                self._cycle_profile_preset(p)
+            return
+        if ch in ("c", "C") and self.right_tab == "logs":
+            if ch == "c":
+                srcs = ("core", "tun", "both")
+                self.log_source = srcs[(srcs.index(self.log_source) + 1) % len(srcs)]
+                self._refresh_runtime_telemetry()
+            else:
+                for fn in ("wisteria-tui-core.log", "wisteria-tui-tun.log"):
+                    try:
+                        (RUNTIME / fn).write_bytes(b"")
+                    except OSError:
+                        pass
+                self._refresh_runtime_telemetry()
+            return
+        if ch in ("f", "F") and self.right_tab == "logs":
+            self.log_follow = not self.log_follow
+            return
+
+        if self.focus == "right":
+            if self.right_tab == "settings":
+                n_items = len(self._settings_items())
+                if ch in (curses.KEY_UP, "k"):
+                    self.set_cursor = (self.set_cursor - 1) % n_items
+                elif ch in (curses.KEY_DOWN, "j"):
+                    self.set_cursor = (self.set_cursor + 1) % n_items
+                elif ch in ("\n", "\r", curses.KEY_ENTER, " ", curses.KEY_RIGHT):
+                    self._activate_setting(1)
+                elif ch == curses.KEY_LEFT:
+                    self._activate_setting(-1)
+                return
+            if self.right_tab == "logs":
+                step = 10 if ch in (curses.KEY_NPAGE, curses.KEY_PPAGE) else 1
+                if ch in (curses.KEY_UP, "k", curses.KEY_PPAGE):
+                    self.log_follow = False
+                    self.log_scroll = max(0, self.log_scroll - step)
+                elif ch in (curses.KEY_DOWN, "j", curses.KEY_NPAGE):
+                    self.log_scroll += step
+                elif ch == "g" or ch == curses.KEY_HOME:
+                    self.log_follow = False
+                    self.log_scroll = 0
+                elif ch == "G" or ch == curses.KEY_END:
+                    self.log_follow = True
+                return
+
+        vis = self._filtered_profiles()
+        if not vis:
             return
         if ch in (curses.KEY_UP, "k"):
-            self.cursor = (self.cursor - 1) % len(self.profiles)
+            self.cursor = (self.cursor - 1) % len(vis)
         elif ch in (curses.KEY_DOWN, "j"):
-            self.cursor = (self.cursor + 1) % len(self.profiles)
+            self.cursor = (self.cursor + 1) % len(vis)
         elif ch == curses.KEY_HOME or ch == "g":
             self.cursor = 0
         elif ch == curses.KEY_END or ch == "G":
-            self.cursor = len(self.profiles) - 1
+            self.cursor = len(vis) - 1
         elif ch in ("\n", "\r", curses.KEY_ENTER):
             self._button_action("connect")
-        elif ch in ("d", "D"):
-            self._button_action("disconnect")
-        elif ch in ("a", "A", "+"):
-            self._open_input()
         elif ch in ("x", "X"):
             p = self._selected()
             if p is not None:
                 self._ask_delete(p)
-        elif ch in ("r", "R"):
-            self._button_action("refresh")
         elif isinstance(ch, str) and ch.isdigit():
             idx = int(ch) - 1
-            if 0 <= idx < len(self.profiles):
+            if 0 <= idx < len(vis):
                 self.cursor = idx
 
     # -- loop
@@ -2945,6 +4131,12 @@ class UI:
                     _id, mx, my, _z, bstate = curses.getmouse()
                 except curses.error:
                     continue
+                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                    self._handle_key(curses.KEY_UP)
+                    continue
+                if bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self._handle_key(curses.KEY_DOWN)
+                    continue
                 if bstate & curses.BUTTON1_CLICKED:
                     if self.modal:
                         continue
@@ -2956,11 +4148,13 @@ class UI:
                 self._handle_modal_key(ch)
             else:
                 self._handle_key(ch)
-            if self.busy:
+            if self.busy or self.ping_busy:
                 self.busy_frame += 1
 
 
 def tui(settings: dict) -> int:
+    os.environ.setdefault("ESCDELAY", "25")
+
     def bootstrap(scr):
         init_colors()
         try:
@@ -2989,6 +4183,7 @@ def cmd_list(profiles: list[dict]) -> int:
 def cmd_status(settings: dict) -> int:
     st = read_status(settings)
     print(f"state:   {'CONNECTED' if st['connected'] else 'OFF'}")
+    print(f"tun:     {'on' if settings.get('tun_enabled') else 'off'} (iface {TUN_IFACE} {'up' if st.get('tun') else 'down'})")
     if st["connected"]:
         store = load_store()
         p = find_profile(store, st["profile_id"] or "")
@@ -2998,6 +4193,8 @@ def cmd_status(settings: dict) -> int:
         if st["rtt"] is not None:
             print(f"rtt:     {st['rtt']} ms")
         print(f"exit:    {exit_ip(settings) or '—'}")
+    if warn := tun_dns_leak_warning():
+        print(f"warn:    {warn}")
     return 0 if st["connected"] else 1
 
 
@@ -3020,9 +4217,12 @@ def cmd_tun(settings: dict, action: str) -> int:
         print(f"tun:      {'on' if enabled else 'off'} (settings.json)")
         print(f"iface:    {TUN_IFACE} {'up' if tun_interface_up() else 'down'}")
         if singbox:
-            print(f"sing-box: {singbox} ({'cap_net_admin ok' if not hint else 'нет cap_net_admin'})")
+            status = "ready" if not hint else hint.splitlines()[0]
+            print(f"sing-box: {singbox} ({status})")
         else:
             print("sing-box: не найден (TUN недоступен)")
+        if warn := tun_dns_leak_warning():
+            print(f"dns:      {warn}")
         return 0
     if action == "on":
         if singbox is None:
@@ -3039,7 +4239,18 @@ def cmd_tun(settings: dict, action: str) -> int:
         print(f"wisteria: settings.json: {exc}", file=sys.stderr)
         return 1
     print(f"TUN {'включён' if action == 'on' else 'выключен'} в настройках")
-    if read_status(settings)["connected"]:
+    st = read_status(settings)
+    if st["connected"]:
+        if app_pids():
+            print("WisteriaDesktop запущен — переподключи профиль в приложении")
+            return 0
+        p = find_profile(load_store(), str(st["profile_id"] or ""))
+        if p is not None:
+            pid = connect(p, settings)
+            print(f"переподключено: {profile_name(p)} (TUN {'on' if action == 'on' else 'off'}), pid {pid}")
+            if warn := tun_dns_leak_warning():
+                print(f"wisteria: {warn}", file=sys.stderr)
+            return 0
         print("текущее ядро работает со старым режимом — переподключи профиль "
               "(--connect NAME|ID|N)")
     return 0

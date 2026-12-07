@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Regression & headless UI smoke tests for tui/wisteria."""
+
+import base64
+import curses
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TUI_PATH = Path(__file__).resolve().parent / "wisteria"
+SINGBOX_BIN = Path.home() / ".config" / "wisteria-desktop" / "bin" / "sing-box"
+
+
+def load_tui_module():
+    loader = importlib.machinery.SourceFileLoader("wisteria_tui_mod", str(TUI_PATH))
+    spec = importlib.util.spec_from_loader("wisteria_tui_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["wisteria_tui_mod"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+wmod = load_tui_module()
+
+
+class TestWisteriaTUICoreFixes(unittest.TestCase):
+    def test_wisteria_toml_jitter_pow_and_client_knobs(self):
+        priv = base64.b64encode(b"A" * 32).decode()
+        pub = base64.b64encode(b"B" * 32).decode()
+        prof = {
+            "id": "p1",
+            "type": "wisteria",
+            "host": "s.example",
+            "port": 443,
+            "transport": "tls",
+            "tls_sni": "cdn.example",
+            "client_priv": priv,
+            "fields": {
+                "pub": pub,
+                "jitter_us": "300",
+                "pow": "18",
+            },
+        }
+        toml = wmod.wisteria_toml(
+            prof, "127.0.0.1:2080", True, "stealth",
+            client_opts={
+                "quiet_health": True,
+                "tls_fingerprint": "edge_106",
+                "intls_shaping": True,
+            },
+        )
+        self.assertIn("quiet_health = true", toml)
+        self.assertIn('tls_fingerprint = "edge_106"', toml)
+        self.assertIn("intls_shaping = true", toml)
+        self.assertIn("pow_difficulty       = 18", toml)
+        self.assertIn("jitter_micro_ms = 1", toml)
+        self.assertNotIn("jitter_micro_ms = 300", toml)
+
+        prof["fields"]["jitter_us"] = "2500"
+        toml2 = wmod.wisteria_toml(prof, "127.0.0.1:2080", False, "stealth")
+        self.assertIn("jitter_micro_ms = 3", toml2)
+
+        with self.assertRaises(ValueError):
+            wmod.wisteria_toml(prof, "127.0.0.1:2080", True, "stealth",
+                               client_opts={"tls_fingerprint": "chrome_bogus"})
+
+    def test_parse_bundle_preserves_lvl_obf_pow(self):
+        pub = base64.b64encode(b"C" * 32).decode()
+        payload = {
+            "v": 1,
+            "name": "bnd",
+            "lvl": "stealth",
+            "pow": 17,
+            "obf": {"jitter_us": "450", "min_pad": "64"},
+            "servers": [{"ep": "edge.example:443", "pub": pub, "transport": "tls"}],
+        }
+        uri = "wisteria://" + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        out = wmod.parse_wisteria_bundle(uri)
+        self.assertEqual(len(out), 1)
+        f = out[0]["fields"]
+        self.assertEqual(f.get("preset"), "stealth")
+        self.assertEqual(f.get("pow"), "17")
+        self.assertEqual(f.get("jitter_us"), "450")
+        self.assertEqual(f.get("min_pad"), "64")
+
+    def test_parse_dns_url_preserves_path(self):
+        typ, host, port, path = wmod.parse_dns_url("https://dns.example:8443/custom-dns")
+        self.assertEqual((typ, host, port, path), ("https", "dns.example", 8443, "/custom-dns"))
+        srv = wmod._build_dns_server("remote", "https://dns.example/dns-query", detour="proxy", new_format=True, tcp_only=True)
+        self.assertEqual(srv["type"], "https")
+        self.assertEqual(srv["path"], "/dns-query")
+        self.assertEqual(srv["detour"], "proxy")
+        self.assertEqual(srv["domain_resolver"], "local")
+
+    def test_getcap_effective_requires_e_bit(self):
+        self.assertTrue(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin=ep\n"))
+        self.assertTrue(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin+ep\n"))
+        self.assertFalse(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin=p\n"))
+        self.assertFalse(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin=ip\n"))
+
+    def test_tun_config_symlink_rule_order_ipv6_multi_endpoints_and_routes(self):
+        if not SINGBOX_BIN.is_file():
+            self.skipTest("sing-box binary not present")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            real_core = td_p / "wisteria-real"
+            real_core.write_text("#!/bin/sh\n", encoding="utf-8")
+            sym_core = td_p / "wisteria-link"
+            sym_core.symlink_to(real_core)
+            prof = {
+                "id": "t1",
+                "type": "wisteria",
+                "host": "203.0.113.10",
+                "port": 443,
+                "fields": {"servers": "203.0.113.10:443, 198.51.100.20:443"},
+            }
+            settings = {
+                "local_port": 2080,
+                "tun_stack": "mixed",
+                "tun_strict_route": True,
+                "bypass_lan": True,
+                "route_direct": "corp.local\n10.30.0.0/16",
+                "route_block": "ads.example\n198.51.100.0/24",
+                "remote_dns": "https://dns.google/dns-query",
+            }
+            cfg = wmod.tun_config(prof, settings, SINGBOX_BIN, sym_core, enable_ipv6=True)
+            inb = cfg["inbounds"][0]
+            self.assertEqual(inb["address"], ["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+            self.assertIn("203.0.113.10/32", inb["route_exclude_address"])
+            self.assertIn("198.51.100.20/32", inb["route_exclude_address"])
+            self.assertIn("10.30.0.0/16", inb["route_exclude_address"])
+
+            rules = cfg["route"]["rules"]
+            proc_idx = next(i for i, r in enumerate(rules) if "process_path" in r)
+            hijack_idx = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
+            self.assertLess(proc_idx, hijack_idx)
+            self.assertEqual(rules[proc_idx]["process_path"], [str(real_core.resolve())])
+
+            cfg_file = td_p / "tun.json"
+            cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+            chk = subprocess.run([str(SINGBOX_BIN), "check", "-c", str(cfg_file)],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
+
+    def test_singbox_unified_tun_config_passes_singbox_check(self):
+        if not SINGBOX_BIN.is_file():
+            self.skipTest("sing-box binary not present")
+        prof = {
+            "id": "v1",
+            "type": "vless",
+            "host": "203.0.113.55",
+            "port": 443,
+            "fields": {
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "security": "tls",
+                "sni": "v.example",
+                "transport": "ws",
+                "path": "/ws",
+            },
+        }
+        settings = {
+            "local_port": 2080,
+            "singbox_core": str(SINGBOX_BIN),
+            "tun_enabled": True,
+            "tun_stack": "mixed",
+            "tun_strict_route": True,
+            "bypass_lan": True,
+            "route_direct": "intranet.local\n10.50.0.0/16",
+            "route_block": "bad.example",
+        }
+        cfg = wmod.singbox_config(prof, settings, unified_tun=True)
+        self.assertEqual([i["type"] for i in cfg["inbounds"]], ["mixed", "tun"])
+        self.assertEqual(cfg["dns"]["final"], "remote")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump(cfg, tf)
+            tmp_path = tf.name
+        try:
+            chk = subprocess.run([str(SINGBOX_BIN), "check", "-c", tmp_path],
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_cli_version_and_help(self):
+        res = subprocess.run([sys.executable, str(TUI_PATH), "--version"],
+                             capture_output=True, text=True, timeout=5)
+        self.assertEqual(res.returncode, 0)
+        self.assertIn(wmod.TUI_VERSION, res.stdout)
+
+    def test_headless_curses_draw_and_navigation(self):
+        class FakeScr:
+            def __init__(self, h, w):
+                self.h, self.w = h, w
+                self.lines = []
+            def getmaxyx(self):
+                return self.h, self.w
+            def erase(self):
+                self.lines.clear()
+            def addnstr(self, y, x, text, n, attr=0):
+                self.lines.append((y, x, str(text)[:n]))
+            def move(self, y, x):
+                pass
+            def refresh(self):
+                pass
+            def timeout(self, _t):
+                pass
+            def keypad(self, _v):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            old_home = wmod.CFG, wmod.PROFILES, wmod.SETTINGS, wmod.RUNTIME, wmod.STATUS, wmod.DISABLED, wmod.TUI_SETTINGS
+            try:
+                base = Path(td)
+                wmod.CFG = base
+                wmod.PROFILES = base / "profiles.json"
+                wmod.SETTINGS = base / "settings.json"
+                wmod.RUNTIME = base / "runtime"
+                wmod.STATUS = wmod.RUNTIME / "wisteria-status.json"
+                wmod.DISABLED = base / ".vpn-disabled"
+                wmod.TUI_SETTINGS = base / "tui.json"
+                wmod.RUNTIME.mkdir(parents=True, exist_ok=True)
+                wmod.save_store({
+                    "profiles": [
+                        {"id": "a1", "type": "wisteria", "name": "Alpha", "host": "127.0.0.1", "port": 443, "latency_ms": 42, "fields": {"preset": "stealth", "pow": "12"}},
+                        {"id": "b2", "type": "vless", "name": "Beta", "host": "198.51.100.5", "port": 443, "latency_ms": 180, "fields": {"sni": "cdn.example"}},
+                    ],
+                    "active": "a1",
+                })
+                wmod.save_settings({"tun_enabled": False, "tun_stack": "mixed", "wisteria_preset": "stealth", "local_port": 2080})
+
+                for size in ((36, 130), (20, 76), (10, 50)):
+                    scr = FakeScr(*size)
+                    ui = wmod.UI(scr, wmod.load_settings())
+                    ui._draw()
+                    if size == (36, 130):
+                        rendered = "\n".join(t for _, _, t in scr.lines)
+                        self.assertIn("PROFILES (2/2)", rendered)
+                        self.assertIn("PROFILE DETAILS", rendered)
+                        for key in ("w", "o", "s", "?", "\x1b"):
+                            ui._handle_key(key) if not ui.modal else ui._handle_modal_key(key)
+                            ui._draw()
+                        ui._handle_key("/")
+                        ui._handle_key("A")
+                        ui._handle_key("l")
+                        ui._handle_key("\n")
+                        self.assertEqual(len(ui._filtered_profiles()), 1)
+                        ui._handle_key("\x1b")
+                        self.assertEqual(len(ui._filtered_profiles()), 2)
+            finally:
+                wmod.CFG, wmod.PROFILES, wmod.SETTINGS, wmod.RUNTIME, wmod.STATUS, wmod.DISABLED, wmod.TUI_SETTINGS = old_home
+
+    def test_real_pty_curses_lifecycle(self):
+        import fcntl
+        import struct
+        import termios
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / ".config" / "wisteria-desktop"
+            cfg.mkdir(parents=True, exist_ok=True)
+            (cfg / "profiles.json").write_text(json.dumps({
+                "profiles": [{
+                    "id": "p1",
+                    "type": "wisteria",
+                    "name": "TestNode",
+                    "host": "127.0.0.1",
+                    "port": 443,
+                    "fields": {"preset": "stealth", "pow": "14"},
+                }],
+                "active": "p1",
+            }), encoding="utf-8")
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 130, 0, 0))
+            env = dict(os.environ, HOME=td, TERM="xterm-256color", ESCDELAY="25")
+            proc = subprocess.Popen(
+                [sys.executable, str(TUI_PATH)],
+                stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+            )
+            os.close(slave)
+            out = bytearray()
+            try:
+                import time as _time
+                deadline = _time.monotonic() + 3.0
+                while _time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        out.extend(os.read(master, 4096))
+                    if b"PROFILES" in out:
+                        break
+                for ch in (b"w", b"o", b"s", b"?", b"\x1b", b"q"):
+                    os.write(master, ch)
+                    _time.sleep(0.08)
+                    while select.select([master], [], [], 0.03)[0]:
+                        try:
+                            out.extend(os.read(master, 4096))
+                        except OSError:
+                            break
+                rc = proc.wait(timeout=4)
+            except OSError:
+                rc = proc.wait(timeout=4)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                os.close(master)
+            self.assertEqual(rc, 0, out.decode("utf-8", "replace"))
+            self.assertIn(b"PROFILES", bytes(out))
+
+    def test_load_store_missing_and_resolved_helpers(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_profiles = wmod.PROFILES
+            try:
+                wmod.PROFILES = Path(td) / "missing-profiles.json"
+                store = wmod.load_store()
+                self.assertEqual(store, {"profiles": [], "subs": [], "active": ""})
+            finally:
+                wmod.PROFILES = old_profiles
+        self.assertTrue(wmod._resolvectl_has_default_route("  Default Route: yes\n"))
+        self.assertFalse(wmod._resolvectl_has_default_route("  Default Route: no\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

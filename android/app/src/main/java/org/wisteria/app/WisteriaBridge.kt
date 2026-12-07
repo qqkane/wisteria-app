@@ -437,17 +437,7 @@ class WisteriaBridge(activity: MainActivity) {
                         .put("invite", isInvite)
                         .put("servers", servers)
                         .put("latency_ms", 0)
-                    val fields = JSONObject()
-                    val lvl = entry.optString("lvl").trim()
-                    if (lvl in listOf("fast", "balance", "stealth")) {
-                        fields.put("preset", lvl)
-                    }
-                    entry.optJSONObject("obf")?.let { obf ->
-                        for (k in listOf("min_pad", "max_pad", "mimic", "obf_mu", "obf_sigma")) {
-                            val v = obf.optString(k).trim()
-                            if (v.isNotEmpty()) fields.put(k, v)
-                        }
-                    }
+                    val fields = extractWisteriaFields(entry, null)
                     if (fields.length() > 0) p.put("fields", fields)
                     TlsTransport.applyPrimaryTls(p, servers)
                     val saved = store.addProfile(p)
@@ -660,10 +650,9 @@ class WisteriaBridge(activity: MainActivity) {
                 .put("invite", isInvite)
                 .put("servers", servers)
                 .put("latency_ms", 0)
-            val linkLvl = entry.optString("lvl").trim().takeIf { it in listOf("fast", "balance", "stealth") }
-            val effPreset = presetByEndpoint[ep] ?: linkLvl
-            if (!effPreset.isNullOrEmpty()) {
-                p.put("fields", JSONObject().put("preset", effPreset))
+            val fields = extractWisteriaFields(entry, presetByEndpoint[ep])
+            if (fields.length() > 0) {
+                p.put("fields", fields)
             }
             TlsTransport.applyPrimaryTls(p, servers)
             store.addProfile(p)?.let { count++ }
@@ -1350,13 +1339,66 @@ class WisteriaBridge(activity: MainActivity) {
 
     // ---- app self-update: APK from the public GitHub release ----
 
+    private fun extractWisteriaFields(entry: JSONObject, presetOverride: String?): JSONObject {
+        val fields = JSONObject()
+        val linkLvl = entry.optString("lvl").trim().takeIf { it in listOf("fast", "balance", "stealth") }
+        val effPreset = presetOverride?.takeIf { it in listOf("fast", "balance", "stealth") } ?: linkLvl
+        if (!effPreset.isNullOrEmpty()) {
+            fields.put("preset", effPreset)
+        }
+        entry.optJSONObject("obf")?.let { obf ->
+            for (k in listOf(
+                "min_pad", "max_pad", "mimic", "obf_mu", "obf_sigma",
+                "jitter_us", "jitter_ms", "coalesce_ms", "filler_min",
+                "filler_max", "filler_ratio", "dir_balance", "rekey", "pow",
+            )) {
+                val v = obf.optString(k).trim()
+                if (v.isNotEmpty()) fields.put(k, v)
+            }
+        }
+        val powTop = entry.optInt("pow", 0)
+        if (powTop > 0 && !fields.has("pow")) {
+            fields.put("pow", powTop.toString())
+        }
+        return fields
+    }
+
+    private fun splitVersion(v: String): Pair<List<Int>, List<String>> {
+        val clean = v.trim().lowercase().removePrefix("v").substringBefore("+")
+        val dash = clean.indexOf('-')
+        val coreStr = if (dash >= 0) clean.substring(0, dash) else clean
+        val preStr = if (dash >= 0) clean.substring(dash + 1) else ""
+        val core = coreStr.split(".").map { part ->
+            val digits = part.takeWhile { it in '0'..'9' }
+            digits.toIntOrNull() ?: 0
+        }
+        val pre = if (preStr.isEmpty()) emptyList() else preStr.split(".")
+        return core to pre
+    }
+
     private fun cmpVersions(a: String, b: String): Int {
-        val pa = a.trim().removePrefix("v").split(".")
-        val pb = b.trim().removePrefix("v").split(".")
-        for (i in 0 until maxOf(pa.size, pb.size)) {
-            val x = pa.getOrNull(i)?.toIntOrNull() ?: 0
-            val y = pb.getOrNull(i)?.toIntOrNull() ?: 0
+        val (ac, ap) = splitVersion(a)
+        val (bc, bp) = splitVersion(b)
+        for (i in 0 until maxOf(ac.size, bc.size)) {
+            val x = ac.getOrNull(i) ?: 0
+            val y = bc.getOrNull(i) ?: 0
             if (x != y) return x.compareTo(y)
+        }
+        if (ap.isEmpty() && bp.isEmpty()) return 0
+        if (ap.isEmpty()) return 1 // stable release > prerelease
+        if (bp.isEmpty()) return -1
+        for (i in 0 until maxOf(ap.size, bp.size)) {
+            val ai = ap.getOrNull(i) ?: return -1
+            val bi = bp.getOrNull(i) ?: return 1
+            val an = ai.toIntOrNull()
+            val bn = bi.toIntOrNull()
+            if (an != null && bn != null) {
+                if (an != bn) return an.compareTo(bn)
+            } else if ((an != null) != (bn != null)) {
+                return if (an != null) -1 else 1
+            } else if (ai != bi) {
+                return ai.compareTo(bi)
+            }
         }
         return 0
     }

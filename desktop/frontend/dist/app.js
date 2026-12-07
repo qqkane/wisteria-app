@@ -88,6 +88,9 @@ const I18N = {
     "vpn.disconnected": "Disconnected",
     "vpn.preset": "Пресет обфускации",
     "set.wpreset": "Пресет wisteria по умолчанию", "set.wpresetNote": "для профилей без своего пресета; применится при следующем подключении",
+    "set.quietHealth": "Тихий health", "set.quietHealthNote": "не слать health-пинги, пока идёт приём; экспериментально",
+    "set.intlsShaping": "Дробление старта потока", "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS, экспериментально",
+    "set.tlsFingerprint": "TLS-отпечаток (uTLS)", "set.tlsFingerprintNote": "фиксированный ClientHello для transport = tls (по умолчанию Firefox 120)",
     "set.scale": "Масштаб интерфейса", "set.scaleNote": "увеличивает шрифты и элементы на больших экранах",
     "set.customTheme": "Своя тема", "set.ctAccent": "Акцент", "set.ctBg": "Фон", "set.ctCard": "Карточки", "set.ctFg": "Текст", "set.ctMuted": "Второстепенный текст",
     "set.tun": "Режим TUN (весь трафик системы)",
@@ -229,6 +232,9 @@ const I18N = {
     "vpn.disconnected": "Disconnected",
     "vpn.preset": "Obfuscation preset",
     "set.wpreset": "Default wisteria preset", "set.wpresetNote": "for profiles without their own preset; applies on next connect",
+    "set.quietHealth": "Quiet health", "set.quietHealthNote": "no health pings while receiving; experimental",
+    "set.intlsShaping": "Stream-start shaping", "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only, experimental",
+    "set.tlsFingerprint": "TLS fingerprint (uTLS)", "set.tlsFingerprintNote": "fixed ClientHello profile for transport = tls (default Firefox 120)",
     "set.scale": "Interface scale", "set.scaleNote": "enlarges fonts and controls on big screens",
     "set.customTheme": "Custom theme", "set.ctAccent": "Accent", "set.ctBg": "Background", "set.ctCard": "Cards", "set.ctFg": "Text", "set.ctMuted": "Muted text",
     "set.tun": "TUN mode (all system traffic)",
@@ -1038,6 +1044,22 @@ function renderSettings() {
         <div class="scale-row"><input type="range" id="s-scale" min="70" max="160" step="5" value="${S.uiScale || 100}"/><span id="s-scale-val">${S.uiScale || 100}%</span></div>
         <label>${esc(t("set.wpreset"))}<span class="set-note">${esc(t("set.wpresetNote"))}</span></label>
         <select id="s-wpreset"><option value="fast">fast</option><option value="balance">balance</option><option value="stealth">stealth</option></select>
+        <label>${esc(t("set.quietHealth"))}<span class="set-note">${esc(t("set.quietHealthNote"))}</span></label>
+        <label class="switch"><input id="s-quiethealth" type="checkbox"/><span class="slider"></span></label>
+        <label>${esc(t("set.intlsShaping"))}<span class="set-note">${esc(t("set.intlsShapingNote"))}</span></label>
+        <label class="switch"><input id="s-intlsshaping" type="checkbox"/><span class="slider"></span></label>
+        <label>${esc(t("set.tlsFingerprint"))}<span class="set-note">${esc(t("set.tlsFingerprintNote"))}</span></label>
+        <select id="s-tlsfp">
+          <option value="">auto (firefox_120)</option>
+          <option value="firefox_120">firefox_120</option>
+          <option value="firefox_105">firefox_105</option>
+          <option value="firefox_102">firefox_102</option>
+          <option value="firefox_99">firefox_99</option>
+          <option value="edge_106">edge_106</option>
+          <option value="edge_85">edge_85</option>
+          <option value="360_11_0">360_11_0</option>
+          <option value="qq_11_1">qq_11_1</option>
+        </select>
         <label>${esc(t("set.lang"))}</label>
         <select id="s-lang"><option value="ru">Русский</option><option value="en">English</option></select>
       </div>
@@ -1563,6 +1585,9 @@ async function fillSettingsForm(s) {
   setv("s-ghtoken", s.github_token || "");
   setv("s-scale", s.ui_scale || 100);
   setv("s-wpreset", s.wisteria_preset || "stealth");
+  setc("s-quiethealth", s.quiet_health);
+  setc("s-intlsshaping", s.intls_shaping);
+  setv("s-tlsfp", s.tls_fingerprint || "");
   const sv = $("s-scale-val"); if (sv) sv.textContent = (s.ui_scale || 100) + "%";
   const ct = Object.assign({}, DEFAULT_CUSTOM, s.custom_theme || {});
   ["accent", "bg", "card", "fg", "muted"].forEach((k) => setv("ct-" + k, ct[k]));
@@ -1598,6 +1623,9 @@ async function saveSettings(silent) {
     theme: S.theme,
     ui_scale: g("s-scale") ? num("s-scale", 100) : cur.ui_scale,
     wisteria_preset: g("s-wpreset") ? $("s-wpreset").value : cur.wisteria_preset,
+    quiet_health: g("s-quiethealth") ? $("s-quiethealth").checked : cur.quiet_health,
+    intls_shaping: g("s-intlsshaping") ? $("s-intlsshaping").checked : cur.intls_shaping,
+    tls_fingerprint: g("s-tlsfp") ? $("s-tlsfp").value : cur.tls_fingerprint,
     custom_theme: S.customTheme || cur.custom_theme,
     local_port: g("s-port") ? num("s-port", 2080) : cur.local_port,
     http_port: g("s-http-port") ? num("s-http-port", 2081) : cur.http_port,

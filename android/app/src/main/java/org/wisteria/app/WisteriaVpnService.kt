@@ -650,12 +650,16 @@ class WisteriaVpnService : VpnService() {
             .put("servers", TlsTransport.engineServers(profile))
             .put("quietHealth", settings.optBoolean("quiet_health"))
             .put("intlsShaping", settings.optBoolean("intls_shaping"))
+        settings.optString("tls_fingerprint").trim().takeIf { it.isNotEmpty() }?.let {
+            cfg.put("tlsFingerprint", it)
+        }
         profile.optJSONObject("fields")?.let { fields ->
             fields.optString("min_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("min_pad", it) }
             fields.optString("max_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("max_pad", it) }
             fields.optString("mimic").toIntOrNull()?.takeIf { it != 0 }?.let { cfg.put("mimic", it) }
             fields.optString("obf_mu").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_mu", it) }
             fields.optString("obf_sigma").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_sigma", it) }
+            fields.optString("pow").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("pow", it) }
         }
 
         EngineHub.pushEvent("state", statusJson("connecting", attempt = 1))

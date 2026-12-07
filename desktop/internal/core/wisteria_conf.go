@@ -87,10 +87,55 @@ func checkObfFields(f map[string]string) error {
 	return nil
 }
 
+// WisteriaClientOptions holds optional client-level experimental knobs added
+// in wisteria v2.1.3-rc.1 ([client] section). Zero values omit the keys so
+// generated configs match older cores byte-for-byte.
+type WisteriaClientOptions struct {
+	DefaultPreset  string
+	QuietHealth    bool
+	TLSFingerprint string
+	IntlsShaping   bool
+}
+
+// validTLSFingerprints mirrors wisteria/internal/tlstransport.FingerprintNames.
+var validTLSFingerprints = map[string]bool{
+	"":            true,
+	"firefox_120": true,
+	"firefox_105": true,
+	"firefox_102": true,
+	"firefox_99":  true,
+	"edge_106":    true,
+	"edge_85":     true,
+	"360_11_0":    true,
+	"qq_11_1":     true,
+}
+
+// ValidTLSFingerprint reports whether name is accepted by [client] tls_fingerprint.
+func ValidTLSFingerprint(name string) bool {
+	return validTLSFingerprints[strings.TrimSpace(strings.ToLower(name))]
+}
+
+func jitterMicroToMs(usStr string) (int, bool) {
+	n, err := strconv.Atoi(usStr)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return (n + 999) / 1000, true
+}
+
 // WisteriaTOML renders the client config. socksListen is the local SOCKS5
 // address; cachePath is the per-profile server-key cache (XX→IK pinning).
 // bypassRU picks the routing mode: RU domains/networks direct, rest tunneled.
 func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defaultPreset ...string) (string, error) {
+	var opts WisteriaClientOptions
+	if len(defaultPreset) > 0 {
+		opts.DefaultPreset = defaultPreset[0]
+	}
+	return WisteriaTOMLWithClient(p, socksListen, cachePath, bypassRU, opts)
+}
+
+// WisteriaTOMLWithClient renders client.toml with optional [client] stealth knobs.
+func WisteriaTOMLWithClient(p Profile, socksListen, cachePath string, bypassRU bool, opts WisteriaClientOptions) (string, error) {
 	if p.Type != TWisteria {
 		return "", fmt.Errorf("профиль %q не wisteria", p.ID)
 	}
@@ -105,12 +150,25 @@ func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defau
 	if err := p.normalizeTLS(); err != nil {
 		return "", err
 	}
+	fp := strings.TrimSpace(strings.ToLower(opts.TLSFingerprint))
+	if !ValidTLSFingerprint(fp) {
+		return "", fmt.Errorf("wisteria: неизвестный tls_fingerprint %q", opts.TLSFingerprint)
+	}
 	tls := p.Transport == "tls"
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
 
 	w("[client]")
 	w("socks5_listen = %q", socksListen)
+	if opts.QuietHealth {
+		w("quiet_health = true")
+	}
+	if fp != "" {
+		w("tls_fingerprint = %q", fp)
+	}
+	if opts.IntlsShaping {
+		w("intls_shaping = true")
+	}
 	w("")
 	// The loader requires the legacy [server] endpoint even when the pool is
 	// given via [[servers]] (it validates before wrapping single entries).
@@ -163,6 +221,9 @@ func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defau
 		w("static_private       = %q", p.ClientPriv)
 		w("server_static_public = \"\"")
 	}
+	if powN, err := strconv.Atoi(p.Fields["pow"]); err == nil && powN > 0 {
+		w("pow_difficulty       = %d", powN)
+	}
 	w("")
 	w("[relay]")
 	w("mode = \"direct\"")
@@ -179,16 +240,17 @@ func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defau
 	// Per-profile preset wins over the global default; both are core preset
 	// labels emitted as [obfuscation].lvl (the core expands them).
 	preset := f["preset"]
-	if preset == "" && len(defaultPreset) > 0 {
-		preset = defaultPreset[0]
+	if preset == "" {
+		preset = opts.DefaultPreset
 	}
 	if !validPreset(preset) {
 		preset = ""
 	}
+	jitterMs, hasJitterMs := jitterMicroToMs(f["jitter_us"])
 	anyObf := preset != "" || f["obf_mu"] != "" || f["obf_sigma"] != "" || f["min_pad"] != "" ||
-		f["jitter_us"] != "" || f["jitter_ms"] != "" || f["coalesce_ms"] != "" ||
+		hasJitterMs || f["jitter_ms"] != "" || f["coalesce_ms"] != "" ||
 		f["mimic"] != "" || f["filler_min"] != "" || f["filler_ratio"] != "" ||
-		f["dir_balance"] != "" || f["rekey"] != "" || f["pow"] != ""
+		f["dir_balance"] != "" || f["rekey"] != ""
 	w("[obfuscation]")
 	if preset != "" {
 		w("lvl = %q", preset)
@@ -203,8 +265,8 @@ func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defau
 		w("min_pad = %s", f["min_pad"])
 		w("max_pad = %s", firstNonEmpty(f["max_pad"], f["min_pad"]))
 	}
-	if f["jitter_us"] != "" {
-		w("jitter_micro_ms = %s", f["jitter_us"])
+	if hasJitterMs {
+		w("jitter_micro_ms = %d", jitterMs)
 	}
 	if f["jitter_ms"] != "" {
 		w("jitter_mean_ms = %s", f["jitter_ms"])
@@ -227,9 +289,6 @@ func WisteriaTOML(p Profile, socksListen, cachePath string, bypassRU bool, defau
 	}
 	if f["rekey"] != "" {
 		w("rekey_frames = %s", f["rekey"])
-	}
-	if f["pow"] != "" {
-		w("# server requires PoW: difficulty carried in crypto config")
 	}
 	if !anyObf {
 		w("# server defaults")

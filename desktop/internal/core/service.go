@@ -127,6 +127,11 @@ type Settings struct {
 	// that carry no per-profile "preset" field (fast|balance|stealth).
 	WisteriaPreset string `json:"wisteria_preset"`
 
+	// Experimental wisteria v2.1.3-rc.1 [client] knobs (opt-in, off by default).
+	QuietHealth    bool   `json:"quiet_health"`
+	TLSFingerprint string `json:"tls_fingerprint"`
+	IntlsShaping   bool   `json:"intls_shaping"`
+
 	// Cores
 	MemLimitMB int    `json:"mem_limit_mb"` // GOMEMLIMIT for the core process, 0 = off
 	LogLevel   string `json:"log_level"`    // sing-box log level
@@ -236,6 +241,10 @@ func (s *Settings) defaults() {
 	if !knownPresets[s.WisteriaPreset] {
 		s.WisteriaPreset = "stealth"
 	}
+	s.TLSFingerprint = strings.TrimSpace(strings.ToLower(s.TLSFingerprint))
+	if !ValidTLSFingerprint(s.TLSFingerprint) {
+		s.TLSFingerprint = ""
+	}
 	if s.RemoteDNS != "" && !validDNSAddress(s.RemoteDNS) {
 		s.RemoteDNS = ""
 	}
@@ -341,18 +350,20 @@ type Dirs struct {
 // by exactly one session, so a teardown racing with a new Start can never
 // touch the new session's state (see the file header).
 type session struct {
-	profile   Profile
-	cmd       *exec.Cmd
-	cancel    context.CancelFunc
-	done      chan struct{} // closed when the session teardown has finished
-	teardown  sync.Once
-	confFile  string
-	socksAddr string
-	httpAddr  string
-	bridge    *HTTPBridge
-	proxySet  bool
-	tunConf   string        // TUN helper config file, removed on teardown
-	tunExited chan struct{} // closed when TUN helper exits after startup
+	profile    Profile
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	done       chan struct{} // closed when the session teardown has finished
+	teardown   sync.Once
+	confFile   string
+	socksAddr  string
+	httpAddr   string
+	bridge     *HTTPBridge
+	proxySet   bool
+	unifiedTun bool          // true when sing-box core runs tun-in directly (no helper process)
+	workDir    string        // non-empty when cmd.Dir needs wintun.dll directory
+	tunConf    string        // TUN helper config file, removed on teardown
+	tunExited  chan struct{} // closed when TUN helper exits after startup
 }
 
 type Service struct {
@@ -593,7 +604,7 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 	// --status path, and clearing it afterwards wiped the diagnostics probe
 	// table (WisteriaDiag always read an empty path).
 	s.wstStatus = ""
-	core, args, confFile, err := s.prepareCore(p)
+	core, args, confFile, workDir, unifiedTun, err := s.prepareCore(p)
 	if err != nil {
 		s.mu.Unlock()
 		return err
@@ -603,7 +614,7 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, core, args...)
 	hideConsole(cmd)
-	cmd.Dir = s.dirs.Runtime
+	cmd.Dir = firstNonEmpty(workDir, s.dirs.Runtime)
 	if s.settings.MemLimitMB > 0 {
 		// Go's soft memory limit; keeps a misbehaving core from eating the host.
 		cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%dMiB", s.settings.MemLimitMB))
@@ -626,13 +637,15 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 		s.logf("job object: %v (ядро может пережить аварийное завершение GUI)", err)
 	}
 	sess := &session{
-		profile:   p,
-		cmd:       cmd,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		confFile:  confFile,
-		socksAddr: socksAddr,
-		httpAddr:  httpAddr,
+		profile:    p,
+		cmd:        cmd,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		confFile:   confFile,
+		socksAddr:  socksAddr,
+		httpAddr:   httpAddr,
+		unifiedTun: unifiedTun,
+		workDir:    workDir,
 	}
 	s.sess = sess
 	if !isReconnect {
@@ -675,7 +688,7 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 
 // prepareCore picks the binary and writes the config file. Called with the
 // lock held (it only touches settings and disk).
-func (s *Service) prepareCore(p Profile) (core string, args []string, confFile string, err error) {
+func (s *Service) prepareCore(p Profile) (core string, args []string, confFile, workDir string, unifiedTun bool, err error) {
 	// User routing lists, parsed once for both renderers.
 	directD, directC := parseRouteList(s.settings.RouteDirect)
 	blockD, blockC := parseRouteList(s.settings.RouteBlock)
@@ -684,18 +697,23 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile s
 	if p.Type == TWisteria {
 		core = firstNonEmpty(cleanCorePath(s.settings.WisteriaCore), FindCore("wisteria-client"))
 		if err := checkCorePath(core); err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
 		if core == "" {
-			return "", nil, "", fmt.Errorf("ядро wisteria-client не найдено — положите его в bin/ рядом с приложением или укажите путь в настройках")
+			return "", nil, "", "", false, fmt.Errorf("ядро wisteria-client не найдено — положите его в bin/ рядом с приложением или укажите путь в настройках")
 		}
-		tomlText, err := WisteriaTOML(p, fmt.Sprintf("%s:%d", s.settings.ListenHost(), s.settings.LocalPort),
-			filepath.Join(s.dirs.Data, "serverkey-"+p.ID+".cache"), !s.settings.NoBypassRU, s.settings.WisteriaPreset)
+		tomlText, err := WisteriaTOMLWithClient(p, fmt.Sprintf("%s:%d", s.settings.ListenHost(), s.settings.LocalPort),
+			filepath.Join(s.dirs.Data, "serverkey-"+p.ID+".cache"), !s.settings.NoBypassRU, WisteriaClientOptions{
+				DefaultPreset:  s.settings.WisteriaPreset,
+				QuietHealth:    s.settings.QuietHealth,
+				TLSFingerprint: s.settings.TLSFingerprint,
+				IntlsShaping:   s.settings.IntlsShaping,
+			})
 		if err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
 		if err := os.WriteFile(confFile, []byte(tomlText), 0o600); err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
 		// Diagnostics feed: the core periodically writes its probe state to
 		// disk; the diagnostics page reads it while the session is up.
@@ -704,7 +722,7 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile s
 			filepath.Join(s.dirs.Data, "serverkey-"+p.ID+".cache"),
 			"--status", statusFile, "--status-interval", "2"}
 		s.wstStatus = statusFile
-		return core, args, confFile, nil
+		return core, args, confFile, "", false, nil
 	}
 	// xray-core as the multiprotocol engine when the per-protocol setting
 	// says so; hysteria2/tuic always need sing-box.
@@ -715,7 +733,7 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile s
 		// carries every transport the app emits, so switch engines instead
 		// of surfacing a fatal xray error to the user.
 		if firstNonEmpty(cleanCorePath(s.settings.SingBoxCore), FindCore("sing-box")) == "" {
-			return "", nil, "", fmt.Errorf("xray 26.11+ не пропускает VLESS без TLS к публичному адресу — скачайте sing-box в Настройки → Ядра или используйте конфиг с TLS/REALITY")
+			return "", nil, "", "", false, fmt.Errorf("xray 26.11+ не пропускает VLESS без TLS к публичному адресу — скачайте sing-box в Настройки → Ядра или используйте конфиг с TLS/REALITY")
 		}
 		s.logf("xray 26.11+ не пропускает VLESS без TLS — профиль %s пойдёт через sing-box", p.Name)
 		useXray = false
@@ -723,10 +741,10 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile s
 	if useXray {
 		core = firstNonEmpty(cleanCorePath(s.settings.XrayCore), FindCore("xray"))
 		if err := checkCorePath(core); err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
 		if core == "" {
-			return "", nil, "", fmt.Errorf("xray не найден — скачайте его кнопкой в Настройки → Ядра или положите в bin/ рядом с приложением")
+			return "", nil, "", "", false, fmt.Errorf("xray не найден — скачайте его кнопкой в Настройки → Ядра или положите в bin/ рядом с приложением")
 		}
 		conf, err := XrayConfig(p, XrayOptions{
 			SocksPort:     s.settings.LocalPort,
@@ -740,44 +758,65 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile s
 			BlockCIDRs:    blockC,
 		})
 		if err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
 		if err := os.WriteFile(confFile, conf, 0o600); err != nil {
-			return "", nil, "", err
+			return "", nil, "", "", false, err
 		}
-		return core, []string{"run", "-c", confFile}, confFile, nil
+		return core, []string{"run", "-c", confFile}, confFile, "", false, nil
 	}
 	core = firstNonEmpty(cleanCorePath(s.settings.SingBoxCore), FindCore("sing-box"))
 	if err := checkCorePath(core); err != nil {
-		return "", nil, "", err
+		return "", nil, "", "", false, err
 	}
 	if core == "" {
-		return "", nil, "", fmt.Errorf("sing-box не найден — скачайте его кнопкой в Настройки → Ядра или положите в bin/ рядом с приложением")
+		return "", nil, "", "", false, fmt.Errorf("sing-box не найден — скачайте его кнопкой в Настройки → Ядра или положите в bin/ рядом с приложением")
+	}
+	var serverIPs []string
+	if s.settings.TunEnabled {
+		dllPath, gateErr := tunGate(core, s.dirs)
+		if gateErr != nil {
+			return "", nil, "", "", false, gateErr
+		}
+		waitTunInterfaceDown(3 * time.Second)
+		if runtime.GOOS == "windows" && filepath.Dir(dllPath) != filepath.Dir(cleanCorePath(core)) {
+			workDir = filepath.Dir(dllPath)
+		}
+		ips, resErr := collectServerAddrs(p)
+		if len(ips) == 0 {
+			return "", nil, "", "", false, fmt.Errorf("TUN: не удалось определить адрес сервера %s: %v", p.Host, resErr)
+		}
+		serverIPs = ips
+		unifiedTun = true
 	}
 	// The generated config must match the engine actually on disk: the
 	// "block" outbound and the legacy DNS schema are gone in current
 	// releases, and a mismatch kills the core before it binds its port.
 	caps := s.singBoxCaps(core)
 	conf, err := SingBoxConfig(p, SingBoxOptions{
-		MixedPort:     s.settings.LocalPort,
-		Listen:        s.settings.ListenHost(),
-		LogLevel:      s.settings.LogLevel,
-		BypassLAN:     s.settings.BypassLAN,
-		RemoteDNS:     s.settings.RemoteDNS,
-		DirectDomains: directD,
-		DirectCIDRs:   directC,
-		BlockDomains:  blockD,
-		BlockCIDRs:    blockC,
-		ModernActions: caps.ModernActions,
-		NewDNSFormat:  caps.NewDNSFormat,
+		MixedPort:      s.settings.LocalPort,
+		Listen:         s.settings.ListenHost(),
+		LogLevel:       s.settings.LogLevel,
+		BypassLAN:      s.settings.BypassLAN,
+		RemoteDNS:      s.settings.RemoteDNS,
+		DirectDomains:  directD,
+		DirectCIDRs:    directC,
+		BlockDomains:   blockD,
+		BlockCIDRs:     blockC,
+		ModernActions:  caps.ModernActions,
+		NewDNSFormat:   caps.NewDNSFormat,
+		TunEnabled:     unifiedTun,
+		TunStack:       s.settings.TunStack,
+		TunStrictRoute: s.settings.TunStrictRoute,
+		ServerIPs:      serverIPs,
 	})
 	if err != nil {
-		return "", nil, "", err
+		return "", nil, "", "", false, err
 	}
 	if err := os.WriteFile(confFile, conf, 0o600); err != nil {
-		return "", nil, "", err
+		return "", nil, "", "", false, err
 	}
-	return core, []string{"run", "-c", confFile}, confFile, nil
+	return core, []string{"run", "-c", confFile}, confFile, workDir, unifiedTun, nil
 }
 
 func (s *Service) supervise(sess *session, ctx context.Context, cancel context.CancelFunc) {
@@ -815,11 +854,17 @@ func (s *Service) supervise(sess *session, ctx context.Context, cancel context.C
 		return
 	}
 
-	// TUN mode: a sing-box helper captures all system traffic into the main
-	// core's SOCKS. In this mode the HTTP bridge and the Windows system
-	// proxy are pointless — routing happens at the L3 level.
+	// TUN mode: either sing-box itself runs tun-in natively (unifiedTun, no
+	// helper process and no /proc/<pid>/exe EACCES on Linux) or a sing-box
+	// helper captures system traffic into the main core's SOCKS.
 	tunActive := false
-	if set.TunEnabled {
+	if sess.unifiedTun {
+		if err := waitTunAdapterUp(waitCh, 15*time.Second, nil); err != nil {
+			s.failSessionFatal(sess, err)
+			return
+		}
+		tunActive = true
+	} else if set.TunEnabled {
 		tunWait, err := s.startTun(sess, ctx, socksAddr, set)
 		if err != nil {
 			// A TUN failure is a missing prerequisite (rights, wintun.dll,
@@ -852,6 +897,9 @@ func (s *Service) supervise(sess *session, ctx context.Context, cancel context.C
 	s.mu.Lock()
 	if tunActive {
 		s.logf("TUN активен — системный прокси и HTTP-мост не используются")
+		if warn := tunResolvedDNSWarning(tunInterfaceName); warn != "" {
+			s.logf("%s", warn)
+		}
 	} else {
 		if set.BridgeEnabled {
 			br, err := StartHTTPBridge(bindHttpAddr, socksAddr)
@@ -1151,52 +1199,35 @@ func resolveExecPath(p string) string {
 	return abs
 }
 
-// startTun launches the sing-box TUN helper on top of the main core's SOCKS
-// inbound and waits for the adapter to appear. Called from supervise with the
-// session not yet marked connected; on failure the caller tears the
-// whole session down. Reads only the session's settings snapshot.
-func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string, set Settings) (<-chan error, error) {
-	singbox := firstNonEmpty(cleanCorePath(set.SingBoxCore), FindCore("sing-box"))
-	if err := checkCorePath(singbox); err != nil {
-		return nil, err
-	}
-	if singbox == "" {
-		return nil, errors.New("для TUN нужно ядро sing-box — скачайте его в Настройках → Ядра")
-	}
+func tunGate(singbox string, dirs Dirs) (dllPath string, err error) {
 	if !IsElevated() {
 		if runtime.GOOS == "windows" {
-			return nil, errors.New("TUN требует прав администратора — перезапустите приложение от администратора (кнопка в настройках)")
+			return "", errors.New("TUN требует прав администратора — перезапустите приложение от администратора (кнопка в настройках)")
 		}
-		// Linux: root is not the only route — a file capability on the
-		// sing-box binary (setcap cap_net_admin=+ep) grants exactly what
-		// the helper needs, without running the whole app elevated.
 		if _, err := tunGrantHint(singbox); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
-	// sing-box loads wintun.dll from disk. Resolve the file itself, not a
-	// boolean: the working directory below must be the directory the DLL
-	// actually landed in, otherwise LoadLibrary fails even though the gate
-	// passed.
-	dllPath := ""
 	if runtime.GOOS == "windows" {
-		dllPath = WintunPath(singbox, s.dirs)
+		dllPath = WintunPath(singbox, dirs)
 		if dllPath == "" {
-			return nil, errors.New("wintun.dll не найден — скачайте его в Настройках → Ядра (кнопка wintun; там же скачается sing-box)")
+			return "", errors.New("wintun.dll не найден — скачайте его в Настройках → Ядра (кнопка wintun; там же скачается sing-box)")
 		}
 	}
-	// The main core's own upstream connection must bypass the tunnel,
-	// otherwise it loops back into the TUN.
+	return dllPath, nil
+}
+
+func collectServerAddrs(p Profile) ([]string, error) {
 	var ips []string
 	var lastResolveErr error
-	if h := strings.TrimSpace(sess.profile.Host); h != "" {
+	if h := strings.TrimSpace(p.Host); h != "" {
 		if resolved, rerr := resolveServerAddrs(h); rerr == nil {
 			ips = append(ips, resolved...)
 		} else {
 			lastResolveErr = rerr
 		}
 	}
-	if extraHosts, ok := sess.profile.Fields["servers"]; ok && extraHosts != "" {
+	if extraHosts, ok := p.Fields["servers"]; ok && extraHosts != "" {
 		for _, rawEp := range strings.Split(extraHosts, ",") {
 			rawEp = strings.TrimSpace(rawEp)
 			if rawEp == "" {
@@ -1216,9 +1247,77 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 			}
 		}
 	}
+	return ips, lastResolveErr
+}
+
+func tunAdapterUp() bool {
+	iface, err := net.InterfaceByName(tunInterfaceName)
+	return err == nil && iface.Index > 0 && (iface.Flags&net.FlagUp) != 0
+}
+
+func waitTunInterfaceDown(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !tunAdapterUp() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func waitTunAdapterUp(waitCh <-chan error, timeout time.Duration, flushTail func() string) error {
+	deadline := time.Now().Add(timeout)
+	bestTail := func() string {
+		if flushTail != nil {
+			return flushTail()
+		}
+		return ""
+	}
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-waitCh:
+			if line := bestTail(); line != "" {
+				return fmt.Errorf("TUN (sing-box) завершился до готовности: %v — %s", err, line)
+			}
+			return fmt.Errorf("TUN (sing-box) завершился до готовности: %v", err)
+		default:
+		}
+		if tunAdapterUp() {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if line := bestTail(); line != "" {
+		return fmt.Errorf("TUN-адаптер %s не появился за %v: %s", tunInterfaceName, timeout, line)
+	}
+	return fmt.Errorf("TUN-адаптер %s не появился за %v (см. логи)", tunInterfaceName, timeout)
+}
+
+// startTun launches the sing-box TUN helper on top of the main core's SOCKS
+// inbound and waits for the adapter to appear. Called from supervise with the
+// session not yet marked connected; on failure the caller tears the
+// whole session down. Reads only the session's settings snapshot.
+func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string, set Settings) (<-chan error, error) {
+	singbox := firstNonEmpty(cleanCorePath(set.SingBoxCore), FindCore("sing-box"))
+	if err := checkCorePath(singbox); err != nil {
+		return nil, err
+	}
+	if singbox == "" {
+		return nil, errors.New("для TUN нужно ядро sing-box — скачайте его в Настройках → Ядра")
+	}
+	dllPath, err := tunGate(singbox, s.dirs)
+	if err != nil {
+		return nil, err
+	}
+	waitTunInterfaceDown(3 * time.Second)
+	// The main core's own upstream connection must bypass the tunnel,
+	// otherwise it loops back into the TUN.
+	ips, lastResolveErr := collectServerAddrs(sess.profile)
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("TUN: не удалось определить адрес сервера %s: %v", sess.profile.Host, lastResolveErr)
 	}
+	directD, directC := parseRouteList(set.RouteDirect)
+	blockD, blockC := parseRouteList(set.RouteBlock)
 	// Capability flags of THIS binary (cached by path+size+mtime): after a
 	// core download or a path change the freshly installed engine gets a
 	// config it can actually parse.
@@ -1230,6 +1329,10 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 		CoreProcessPath: resolveExecPath(sess.cmd.Path),
 		UpstreamTCPOnly: sess.profile.Type == TWisteria,
 		BypassLAN:       set.BypassLAN,
+		DirectDomains:   directD,
+		DirectCIDRs:     directC,
+		BlockDomains:    blockD,
+		BlockCIDRs:      blockC,
 		RemoteDNS:       set.RemoteDNS,
 		ModernDNS:       caps.ModernActions,
 		NewDNSFormat:    &newDNS,
@@ -1287,32 +1390,17 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- tcmd.Wait() }()
-	tunDeadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(tunDeadline) {
+	if err := waitTunAdapterUp(waitCh, 15*time.Second, flushTail); err != nil {
+		if tcmd.Process != nil {
+			_ = tcmd.Process.Kill()
+		}
 		select {
-		case err := <-waitCh:
-			if line := flushTail(); line != "" {
-				return nil, fmt.Errorf("TUN (sing-box) завершился до готовности: %v — %s", err, line)
-			}
-			return nil, fmt.Errorf("TUN (sing-box) завершился до готовности: %v", err)
-		default:
+		case <-waitCh:
+		case <-time.After(time.Second):
 		}
-		if iface, err := net.InterfaceByName(tunInterfaceName); err == nil && iface.Index > 0 && (iface.Flags&net.FlagUp) != 0 {
-			return waitCh, nil
-		}
-		time.Sleep(300 * time.Millisecond)
+		return nil, err
 	}
-	_ = tcmd.Process.Kill()
-	// Reap the killed helper: a zombie still holding the wintun session
-	// would make the next attempt fail with "adapter already exists".
-	select {
-	case <-waitCh:
-	case <-time.After(time.Second):
-	}
-	if line := flushTail(); line != "" {
-		return nil, fmt.Errorf("TUN-адаптер %s не появился за 15с: %s", tunInterfaceName, line)
-	}
-	return nil, errors.New("TUN-адаптер " + tunInterfaceName + " не появился за 15с (см. логи)")
+	return waitCh, nil
 }
 
 // hasWintunDLL: sing-box on Windows loads wintun.dll from disk at TUN

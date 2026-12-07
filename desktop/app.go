@@ -22,7 +22,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "2.1.4-rc.1"
+const appVersion = "2.1.4"
 
 type App struct {
 	ctx      context.Context
@@ -969,6 +969,9 @@ func (a *App) SaveSettings(s core.Settings) core.Settings {
 			old.TunEnabled != out.TunEnabled ||
 			old.TunStack != out.TunStack ||
 			old.TunStrictRoute != out.TunStrictRoute ||
+			old.QuietHealth != out.QuietHealth ||
+			old.TLSFingerprint != out.TLSFingerprint ||
+			old.IntlsShaping != out.IntlsShaping ||
 			engineChanged ||
 			a.effPreset(old, id) != a.effPreset(out, id)
 		if changed {

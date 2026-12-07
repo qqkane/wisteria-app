@@ -25,6 +25,10 @@ func TestCompareVersions(t *testing.T) {
 		{"1.12", "1.12.0", 0},     // missing parts pad with zero
 		{"25.8.29", "1.99.99", 1}, // date-style xray versions compare numerically
 		{"0.6.8", "0.6.10", -1},
+		{"2.1.4-rc.1", "2.1.4", -1},
+		{"2.1.4-rc.1", "2.1.4-rc.2", -1},
+		{"2.1.4-rc.1", "2.1.3", 1},
+		{"v2.1.4-rc.1", "2.1.4-rc.1", 0},
 	}
 	for _, c := range cases {
 		if got := CompareVersions(c.a, c.b); got != c.want {
@@ -39,6 +43,7 @@ func TestProbeVersionParsing(t *testing.T) {
 		"sing-box version 1.12.14\n\nEnvironment: go1.24": "1.12.14",
 		"Xray 25.8.29 (Xray, Penetrates All.)":            "25.8.29",
 		"Wisteria client v0.7.1 (abc123)":                 "0.7.1",
+		"wisteria-client v2.1.3-rc.1 (linux/amd64)":       "2.1.3-rc.1",
 		"no version here":                                 "",
 	} {
 		if got := versionToken.FindString(out); got != want && trimV(got) != want {

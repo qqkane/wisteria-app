@@ -481,6 +481,7 @@ func ParseWisteriaTOML(text string) (Profile, error) {
 		Crypto struct {
 			StaticPrivate      string `toml:"static_private"`
 			ServerStaticPublic string `toml:"server_static_public"`
+			POWDifficulty      int    `toml:"pow_difficulty"`
 		} `toml:"crypto"`
 		Obfuscation struct {
 			// Lvl is the preset label the core's own renderer writes
@@ -554,6 +555,9 @@ func ParseWisteriaTOML(text string) (Profile, error) {
 	if pub != "" {
 		p.Fields["pub"] = pub
 	}
+	if doc.Crypto.POWDifficulty > 0 {
+		p.Fields["pow"] = strconv.Itoa(doc.Crypto.POWDifficulty)
+	}
 	o := doc.Obfuscation
 	if strings.TrimSpace(o.Lvl) != "" {
 		norm, ok := normalizeBundlePreset(o.Lvl)
@@ -572,8 +576,8 @@ func ParseWisteriaTOML(text string) (Profile, error) {
 		p.Fields["min_pad"] = strconv.Itoa(o.MinPad)
 		p.Fields["max_pad"] = strconv.Itoa(o.MaxPad)
 	}
-	if o.JitterMicro != 0 {
-		p.Fields["jitter_us"] = strconv.Itoa(o.JitterMicro)
+	if o.JitterMicro > 0 {
+		p.Fields["jitter_us"] = strconv.Itoa(o.JitterMicro * 1000)
 	}
 	if o.JitterMean != 0 {
 		p.Fields["jitter_ms"] = strconv.Itoa(o.JitterMean)

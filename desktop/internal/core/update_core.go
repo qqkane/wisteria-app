@@ -56,7 +56,7 @@ func dirWritable(dir string) bool {
 	return os.Remove(probe) == nil
 }
 
-var versionToken = regexp.MustCompile(`v?\d+(?:\.\d+)+`)
+var versionToken = regexp.MustCompile(`v?\d+(?:\.\d+)+(?:-rc\.\d+|-alpha(?:\.\d+)?|-beta(?:\.\d+)?)?`)
 
 // probeVersion runs `<core> version` and extracts the first version-looking
 // token ("sing-box version 1.12.14", "Xray 25.8.29 ...").

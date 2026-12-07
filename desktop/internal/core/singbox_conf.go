@@ -29,6 +29,14 @@ type SingBoxOptions struct {
 	// NewDNSFormat: sing-box >= 1.12 — typed DNS servers plus the
 	// route.default_domain_resolver the newer engine requires.
 	NewDNSFormat bool
+	// Unified TUN mode: add tun-in directly to sing-box instead of a second
+	// helper process (fixes Linux cap_net_admin /proc/<pid>/exe EACCES loops
+	// and keeps native UDP for hy2/tuic/vless).
+	TunEnabled     bool
+	TunStack       string
+	TunStrictRoute bool
+	ServerIPs      []string
+	EnableIPv6     *bool
 }
 
 func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
@@ -49,6 +57,43 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 	}
 	route := map[string]any{"final": "proxy"}
 	var rules []any
+	outbounds := []any{out, map[string]any{"type": "direct", "tag": "direct"}}
+	inbounds := []any{map[string]any{
+		"type":        "mixed",
+		"tag":         "in",
+		"listen":      listen,
+		"listen_port": o.MixedPort,
+	}}
+	if o.TunEnabled {
+		tunOpt := TunOptions{
+			ServerIPs:   o.ServerIPs,
+			DirectCIDRs: o.DirectCIDRs,
+			ModernDNS:   o.ModernActions,
+			Stack:       o.TunStack,
+			StrictRoute: o.TunStrictRoute,
+			EnableIPv6:  o.EnableIPv6,
+		}
+		inbounds = append(inbounds, buildTunInbound(tunOpt))
+		route["auto_detect_interface"] = true
+		if o.ModernActions {
+			rules = append(rules,
+				map[string]any{"action": "sniff"},
+				map[string]any{"inbound": []string{"tun-in"}, "protocol": "dns", "action": "hijack-dns"},
+				map[string]any{"inbound": []string{"tun-in"}, "port": 53, "action": "hijack-dns"},
+			)
+		} else {
+			rules = append(rules, map[string]any{
+				"inbound": []string{"tun-in"}, "protocol": "dns", "outbound": "dns-out",
+			})
+			outbounds = append(outbounds, map[string]any{"type": "dns", "tag": "dns-out"})
+		}
+		rules = append(rules, map[string]any{
+			"ip_cidr": []string{"127.0.0.0/8", "::1/128"}, "outbound": "direct",
+		})
+		if serverCIDRs := normalizeIPCIDRs(o.ServerIPs); len(serverCIDRs) > 0 {
+			rules = append(rules, map[string]any{"ip_cidr": serverCIDRs, "outbound": "direct"})
+		}
+	}
 	if o.BypassLAN {
 		rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 	}
@@ -56,7 +101,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		rules = append(rules, map[string]any{"domain_suffix": o.DirectDomains, "outbound": "direct"})
 	}
 	if len(o.DirectCIDRs) > 0 {
-		rules = append(rules, map[string]any{"ip_cidr": o.DirectCIDRs, "outbound": "direct"})
+		rules = append(rules, map[string]any{"ip_cidr": normalizeIPCIDRs(o.DirectCIDRs), "outbound": "direct"})
 	}
 	hasBlock := len(o.BlockDomains) > 0 || len(o.BlockCIDRs) > 0
 	// blockRule carries the two spellings of "drop this": the removed
@@ -74,23 +119,17 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		rules = append(rules, blockRule(map[string]any{"domain_suffix": o.BlockDomains}))
 	}
 	if len(o.BlockCIDRs) > 0 {
-		rules = append(rules, blockRule(map[string]any{"ip_cidr": o.BlockCIDRs}))
+		rules = append(rules, blockRule(map[string]any{"ip_cidr": normalizeIPCIDRs(o.BlockCIDRs)}))
 	}
 	if len(rules) > 0 {
 		route["rules"] = rules
 	}
-	outbounds := []any{out, map[string]any{"type": "direct", "tag": "direct"}}
 	if hasBlock && !o.ModernActions {
 		outbounds = append(outbounds, map[string]any{"type": "block", "tag": "block"})
 	}
 	cfg := map[string]any{
-		"log": map[string]any{"level": level, "timestamp": true},
-		"inbounds": []any{map[string]any{
-			"type":        "mixed",
-			"tag":         "in",
-			"listen":      listen,
-			"listen_port": o.MixedPort,
-		}},
+		"log":       map[string]any{"level": level, "timestamp": true},
+		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     route,
 	}
@@ -99,15 +138,28 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		// engine refuses to start without route.default_domain_resolver,
 		// and a domain-based proxy server needs a resolver to dial at all.
 		servers := []any{}
-		if o.RemoteDNS != "" {
-			remote, _ := buildSingBoxDNSServer("remote", o.RemoteDNS, "", true)
-			servers = append(servers, remote)
-			route["default_domain_resolver"] = "remote"
-		} else {
+		if o.TunEnabled {
+			remoteDNS := firstNonEmpty(o.RemoteDNS, "udp://8.8.8.8")
+			remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
+			servers = append(servers, remote, map[string]any{"type": "local", "tag": "local"})
 			route["default_domain_resolver"] = "local"
+			cfg["dns"] = map[string]any{"servers": servers, "final": "remote"}
+		} else {
+			if o.RemoteDNS != "" {
+				remote, _ := buildSingBoxDNSServer("remote", o.RemoteDNS, "", true)
+				servers = append(servers, remote)
+				route["default_domain_resolver"] = "remote"
+			} else {
+				route["default_domain_resolver"] = "local"
+			}
+			servers = append(servers, map[string]any{"type": "local", "tag": "local"})
+			cfg["dns"] = map[string]any{"servers": servers}
 		}
-		servers = append(servers, map[string]any{"type": "local", "tag": "local"})
-		cfg["dns"] = map[string]any{"servers": servers}
+	} else if o.TunEnabled {
+		remoteDNS := firstNonEmpty(o.RemoteDNS, "udp://8.8.8.8")
+		cfg["dns"] = map[string]any{
+			"servers": []any{map[string]any{"tag": "remote", "address": remoteDNS, "detour": "proxy"}},
+		}
 	} else if o.RemoteDNS != "" {
 		// Resolve the outbound SERVER's own domain through the chosen DNS.
 		// NO route.default_domain_resolver here: that key only exists from

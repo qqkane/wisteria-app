@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -50,12 +51,14 @@ type bundleServer struct {
 }
 
 type bundlePayload struct {
-	V         int            `json:"v"`
-	Servers   []bundleServer `json:"servers"`
-	Name      string         `json:"name"`
-	Key       string         `json:"key"`                // link variant only: client private key
-	Level     string         `json:"lvl,omitempty"`      // obfuscation preset label (fast|balance|stealth)
-	LevelLock bool           `json:"lvl_lock,omitempty"` // optional admin lock hint
+	V         int               `json:"v"`
+	Servers   []bundleServer    `json:"servers"`
+	Name      string            `json:"name"`
+	Key       string            `json:"key"`                // link variant only: client private key
+	Level     string            `json:"lvl,omitempty"`      // obfuscation preset label (fast|balance|stealth)
+	LevelLock bool              `json:"lvl_lock,omitempty"` // optional admin lock hint
+	Obf       map[string]string `json:"obf,omitempty"`      // optional [obfuscation] overrides (+ pow)
+	Pow       int               `json:"pow,omitempty"`      // optional [crypto].pow_difficulty
 }
 
 func normalizeBundlePreset(raw string) (string, bool) {
@@ -149,6 +152,9 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 	if r := []rune(name); len(r) > bundleMaxNameLen {
 		name = string(r[:bundleMaxNameLen])
 	}
+	if err := validateBundleObf(b.Obf, b.Pow); err != nil {
+		return nil, err
+	}
 	clientPriv := ""
 	clientPub := ""
 	if k := strings.TrimSpace(b.Key); k != "" {
@@ -207,6 +213,7 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 			Invite: clientPriv == "",
 			Fields: map[string]string{},
 		}
+		applyBundleObf(&p, b.Obf, b.Pow)
 		if preset != "" {
 			p.Fields["preset"] = preset
 		}
@@ -231,6 +238,39 @@ func ParseWisteriaBundle(raw string) ([]Profile, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+func validateBundleObf(obf map[string]string, pow int) error {
+	if pow < 0 {
+		return fmt.Errorf("wisteria: pow = %d — нужно неотрицательное целое", pow)
+	}
+	for _, k := range obfUintFields {
+		if v := strings.TrimSpace(obf[k]); v != "" && !validObfUint(v) {
+			return fmt.Errorf("wisteria: %s = %q — нужно неотрицательное целое", k, v)
+		}
+	}
+	for _, k := range obfFloatFields {
+		if v := strings.TrimSpace(obf[k]); v != "" && !validObfFloat(v) {
+			return fmt.Errorf("wisteria: %s = %q — нужно число (TOML float)", k, v)
+		}
+	}
+	return nil
+}
+
+func applyBundleObf(p *Profile, obf map[string]string, pow int) {
+	for _, k := range obfUintFields {
+		if v := strings.TrimSpace(obf[k]); v != "" {
+			p.Fields[k] = v
+		}
+	}
+	for _, k := range obfFloatFields {
+		if v := strings.TrimSpace(obf[k]); v != "" {
+			p.Fields[k] = v
+		}
+	}
+	if pow > 0 {
+		p.Fields["pow"] = strconv.Itoa(pow)
+	}
 }
 
 // ParseLinkAll parses one pasted line into 1..N profiles: a wisteria bundle

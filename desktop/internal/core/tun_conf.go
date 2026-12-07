@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -45,12 +47,74 @@ type TunOptions struct {
 	CoreProcessPath string   // absolute path to the main core executable (bypass TUN to prevent self-routing loops)
 	UpstreamTCPOnly bool     // true for wisteria-client (armon/go-socks5 has no UDP ASSOCIATE)
 	BypassLAN       bool
-	RemoteDNS       string // resolver for hijacked DNS, "" = tcp://8.8.8.8 via tunnel
-	ModernDNS       bool   // sing-box >= 1.11 route actions (kept for existing callers/tests)
-	NewDNSFormat    *bool  // sing-box >= 1.12 typed DNS servers; nil defaults to ModernDNS (keeps legacy tests clean while defaulting modern configs to 1.12+)
+	DirectDomains   []string // user list: domains bypassing the tunnel
+	DirectCIDRs     []string // user list: IPs/CIDRs bypassing the tunnel
+	BlockDomains    []string // user list: blocked domains
+	BlockCIDRs      []string // user list: blocked IPs/CIDRs
+	RemoteDNS       string   // resolver for hijacked DNS, "" = tcp://8.8.8.8 via tunnel
+	ModernDNS       bool     // sing-box >= 1.11 route actions (kept for existing callers/tests)
+	NewDNSFormat    *bool    // sing-box >= 1.12 typed DNS servers; nil defaults to ModernDNS (keeps legacy tests clean while defaulting modern configs to 1.12+)
 	LogLevel        string
 	Stack           string // "mixed" (default) | "gvisor" | "system"
 	StrictRoute     bool   // tighter leak protection; may break LAN access
+	EnableIPv6      *bool  // override host IPv6 detection (nil = auto-detect)
+}
+
+func hostIPv6Enabled() bool {
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	for _, p := range []string{
+		"/proc/sys/net/ipv6/conf/all/disable_ipv6",
+		"/proc/sys/net/ipv6/conf/default/disable_ipv6",
+	} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return false
+		}
+		if strings.TrimSpace(string(data)) != "0" {
+			return false
+		}
+	}
+	return true
+}
+
+func buildTunInbound(o TunOptions) map[string]any {
+	stack := o.Stack
+	if stack != "gvisor" && stack != "system" {
+		stack = "mixed"
+	}
+	addrs := []string{"172.19.0.1/30"}
+	useV6 := hostIPv6Enabled()
+	if o.EnableIPv6 != nil {
+		useV6 = *o.EnableIPv6
+	}
+	if useV6 {
+		addrs = append(addrs, "fdfe:dcba:9876::1/126")
+	}
+	exclCIDRs := normalizeIPCIDRs(append(append([]string(nil), o.ServerIPs...), o.DirectCIDRs...))
+
+	in := map[string]any{
+		"type":           "tun",
+		"tag":            "tun-in",
+		"interface_name": tunInterfaceName,
+		"address":        addrs,
+		"mtu":            9000,
+		"auto_route":     true,
+		"strict_route":   o.StrictRoute,
+		"stack":          stack,
+	}
+	// Legacy sing-box needs inbound sniffing for the dns protocol rule;
+	// modern ones sniff via the route rule action below.
+	if !o.ModernDNS {
+		in["sniff"] = true
+	}
+	if len(exclCIDRs) > 0 {
+		// Kernel-level exclusion: packets to the VPN server and user direct
+		// subnets never enter the TUN device at all, preventing routing loops.
+		in["route_exclude_address"] = exclCIDRs
+	}
+	return in
 }
 
 func TunConfig(o TunOptions) ([]byte, error) {
@@ -63,11 +127,6 @@ func TunConfig(o TunOptions) ([]byte, error) {
 		return nil, fmt.Errorf("socks-порт %q: %v", portStr, err)
 	}
 	level := firstNonEmpty(o.LogLevel, "warn")
-
-	stack := o.Stack
-	if stack != "gvisor" && stack != "system" {
-		stack = "mixed"
-	}
 
 	// 1.12+ typed DNS servers are opt-in through NewDNSFormat; when the
 	// caller does not know (old tests, hand-built options) it follows the
@@ -89,34 +148,23 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	// sing-box rejects bare addresses in ip_cidr, and a v6 address needs
 	// /128 to mean "this host".
 	serverCIDRs := normalizeIPCIDRs(o.ServerIPs)
+	directCIDRs := normalizeIPCIDRs(o.DirectCIDRs)
+	blockCIDRs := normalizeIPCIDRs(o.BlockCIDRs)
+	hasBlock := len(o.BlockDomains) > 0 || len(blockCIDRs) > 0
 
-	in := map[string]any{
-		"type":           "tun",
-		"tag":            "tun-in",
-		"interface_name": tunInterfaceName,
-		"address":        []string{"172.19.0.1/30"},
-		"mtu":            9000,
-		"auto_route":     true,
-		"strict_route":   o.StrictRoute,
-		"stack":          stack,
-	}
-	// Legacy sing-box needs inbound sniffing for the dns protocol rule;
-	// modern ones sniff via the route rule action below.
-	if !o.ModernDNS {
-		in["sniff"] = true
-	}
-	if len(serverCIDRs) > 0 {
-		// Kernel-level exclusion: packets to the VPN server never enter
-		// the TUN device at all, preventing routing loops on both modern
-		// and legacy sing-box versions.
-		in["route_exclude_address"] = serverCIDRs
-	}
+	in := buildTunInbound(o)
 
 	var rules []any
 	if o.ModernDNS {
-		// Sniffing must be a rule of its own: without it the "protocol":
-		// "dns" condition never matches and DNS silently dies over TUN.
+		// Sniffing must precede protocol matching; the main core's own
+		// process rule comes BEFORE hijack-dns so its DNS lookups for domain
+		// server endpoints or bypass_ru never deadlock into its own proxy.
 		rules = append(rules, map[string]any{"action": "sniff"})
+		if o.CoreProcessPath != "" {
+			rules = append(rules, map[string]any{
+				"process_path": []string{o.CoreProcessPath}, "outbound": "direct",
+			})
+		}
 		rules = append(rules, map[string]any{
 			"inbound": []string{"tun-in"}, "protocol": "dns", "action": "hijack-dns",
 		})
@@ -126,6 +174,11 @@ func TunConfig(o TunOptions) ([]byte, error) {
 			"inbound": []string{"tun-in"}, "port": 53, "action": "hijack-dns",
 		})
 	} else {
+		if o.CoreProcessPath != "" {
+			rules = append(rules, map[string]any{
+				"process_path": []string{o.CoreProcessPath}, "outbound": "direct",
+			})
+		}
 		rules = append(rules, map[string]any{
 			"inbound": []string{"tun-in"}, "protocol": "dns", "outbound": "dns-out",
 		})
@@ -138,16 +191,28 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	if len(serverCIDRs) > 0 {
 		rules = append(rules, map[string]any{"ip_cidr": serverCIDRs, "outbound": "direct"})
 	}
-	if o.CoreProcessPath != "" {
-		// wisteria-client's bypass_ru direct connections originate on the
-		// host: without this rule each one re-enters wisteria0 → sing-box →
-		// SOCKS → wisteria-client forever.
-		rules = append(rules, map[string]any{
-			"process_path": []string{o.CoreProcessPath}, "outbound": "direct",
-		})
-	}
 	if o.BypassLAN {
 		rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
+	}
+	if len(o.DirectDomains) > 0 {
+		rules = append(rules, map[string]any{"domain_suffix": o.DirectDomains, "outbound": "direct"})
+	}
+	if len(directCIDRs) > 0 {
+		rules = append(rules, map[string]any{"ip_cidr": directCIDRs, "outbound": "direct"})
+	}
+	blockRule := func(match map[string]any) map[string]any {
+		if o.ModernDNS {
+			match["action"] = "reject"
+		} else {
+			match["outbound"] = "block"
+		}
+		return match
+	}
+	if len(o.BlockDomains) > 0 {
+		rules = append(rules, blockRule(map[string]any{"domain_suffix": o.BlockDomains}))
+	}
+	if len(blockCIDRs) > 0 {
+		rules = append(rules, blockRule(map[string]any{"ip_cidr": blockCIDRs}))
 	}
 	if o.UpstreamTCPOnly {
 		// QUIC/HTTP3 would wait for a UDP ASSOCIATE the upstream cannot
@@ -171,14 +236,13 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	if !o.ModernDNS {
 		outbounds = append(outbounds, map[string]any{"type": "dns", "tag": "dns-out"})
 	}
-	if o.UpstreamTCPOnly && !o.ModernDNS {
+	if (o.UpstreamTCPOnly || hasBlock) && !o.ModernDNS {
 		// The legacy generator has no reject action; the block outbound is
-		// the 1.10 way to drop the same UDP.
+		// the 1.10 way to drop the same UDP/blocked traffic.
 		outbounds = append(outbounds, map[string]any{"type": "block", "tag": "block"})
 	}
 
 	route := map[string]any{
-		"rules":                 rules,
 		"final":                 "proxy",
 		"auto_detect_interface": true,
 	}
@@ -186,10 +250,14 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	dns := map[string]any{}
 	if newDNS {
 		if !o.ModernDNS {
-			rules = append([]any{
-				map[string]any{"action": "sniff"},
-				map[string]any{"inbound": []string{"tun-in"}, "protocol": "dns", "action": "hijack-dns"},
-			}, rules...)
+			prefix := []any{map[string]any{"action": "sniff"}}
+			if o.CoreProcessPath != "" {
+				prefix = append(prefix, map[string]any{
+					"process_path": []string{o.CoreProcessPath}, "outbound": "direct",
+				})
+			}
+			prefix = append(prefix, map[string]any{"inbound": []string{"tun-in"}, "protocol": "dns", "action": "hijack-dns"})
+			rules = append(prefix, rules...)
 		}
 		remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
 		dns["servers"] = []any{
@@ -207,6 +275,7 @@ func TunConfig(o TunOptions) ([]byte, error) {
 			"tag": "remote", "address": remoteDNS, "detour": "proxy",
 		}}
 	}
+	route["rules"] = rules
 
 	cfg := map[string]any{
 		"log":       map[string]any{"level": level, "timestamp": true},

@@ -166,15 +166,18 @@ func ghLatest(repo string) (string, []ghAsset, error) {
 
 // CompareVersions compares dotted numeric versions ("v1.2.3" tolerated).
 // Returns -1 when a < b, 0 when equal, 1 when a > b.
+// CompareVersions compares SemVer-like strings including optional -rc.N /
+// prerelease tags (a release 2.1.4 sorts newer than 2.1.4-rc.1).
 func CompareVersions(a, b string) int {
-	pa, pb := versionParts(a), versionParts(b)
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		x, y := 0, 0
-		if i < len(pa) {
-			x = pa[i]
+	ac, ap := splitVersion(a)
+	bc, bp := splitVersion(b)
+	for i := 0; i < len(ac) || i < len(bc); i++ {
+		var x, y int
+		if i < len(ac) {
+			x = ac[i]
 		}
-		if i < len(pb) {
-			y = pb[i]
+		if i < len(bc) {
+			y = bc[i]
 		}
 		if x != y {
 			if x < y {
@@ -183,12 +186,59 @@ func CompareVersions(a, b string) int {
 			return 1
 		}
 	}
+	if len(ap) == 0 && len(bp) == 0 {
+		return 0
+	}
+	if len(ap) == 0 {
+		return 1 // stable release > prerelease
+	}
+	if len(bp) == 0 {
+		return -1
+	}
+	for i := 0; i < len(ap) || i < len(bp); i++ {
+		if i >= len(ap) {
+			return -1
+		}
+		if i >= len(bp) {
+			return 1
+		}
+		an, aOk := parseDigits(ap[i])
+		bn, bOk := parseDigits(bp[i])
+		switch {
+		case aOk && bOk:
+			if an != bn {
+				if an < bn {
+					return -1
+				}
+				return 1
+			}
+		case aOk != bOk:
+			if aOk {
+				return -1 // SemVer: numeric identifiers have lower precedence than non-numeric
+			}
+			return 1
+		default:
+			if ap[i] != bp[i] {
+				if ap[i] < bp[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
 	return 0
 }
 
-func versionParts(v string) []int {
+func splitVersion(v string) (core []int, pre []string) {
 	v = strings.TrimPrefix(strings.TrimSpace(strings.ToLower(v)), "v")
-	var out []int
+	if plus := strings.IndexByte(v, '+'); plus >= 0 {
+		v = v[:plus]
+	}
+	preStr := ""
+	if dash := strings.IndexByte(v, '-'); dash >= 0 {
+		preStr = v[dash+1:]
+		v = v[:dash]
+	}
 	for _, p := range strings.Split(v, ".") {
 		n := 0
 		for _, r := range p {
@@ -197,9 +247,26 @@ func versionParts(v string) []int {
 			}
 			n = n*10 + int(r-'0')
 		}
-		out = append(out, n)
+		core = append(core, n)
 	}
-	return out
+	if preStr != "" {
+		pre = strings.Split(preStr, ".")
+	}
+	return core, pre
+}
+
+func parseDigits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n, true
 }
 
 // ghDownload fetches a release asset to dest through the API download
