@@ -1718,6 +1718,10 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
         rules.append({"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"})
         if server_cidrs:
             rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
+        # High UDP ports direct: Roblox game servers (49152-65535) stall
+        # to a black screen through a datacenter exit; sing-box process
+        # matching does not fire on the mixed stack (Go generator parity).
+        rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
     if settings.get("bypass_lan"):
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:
@@ -2239,6 +2243,10 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
     ]
     if server_cidrs:
         rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
+    # High UDP ports direct: Roblox game servers (49152-65535) stall to
+    # a black screen through a datacenter exit; sing-box process
+    # matching does not fire on the mixed stack (verified on-host).
+    rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
     if bypass_lan:
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:

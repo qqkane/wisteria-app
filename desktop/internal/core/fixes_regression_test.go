@@ -168,6 +168,69 @@ func TestTunConfigProcessPathBeforeHijackDNSAndRoutes(t *testing.T) {
 	}
 }
 
+// TestTunConfigRobloxUDPBypass: high UDP ports (Roblox game servers,
+// 49152-65535) must route direct, after the TCP-only reject block so
+// TCP-only profiles keep their semantics.
+func TestTunConfigRobloxUDPBypass(t *testing.T) {
+	yes := true
+	conf, err := TunConfig(TunOptions{
+		SocksAddr:    "127.0.0.1:2080",
+		ModernDNS:    true,
+		NewDNSFormat: &yes,
+		EnableIPv6:   &yes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(conf, &m); err != nil {
+		t.Fatal(err)
+	}
+	rules := m["route"].(map[string]any)["rules"].([]any)
+	found := false
+	for _, r := range rules {
+		rm := r.(map[string]any)
+		port, _ := rm["port_range"].([]any)
+		netw, _ := rm["network"].([]any)
+		if len(port) == 1 && port[0] == "49152:65535" && len(netw) == 1 && netw[0] == "udp" && rm["outbound"] == "direct" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("49152:65535/udp direct bypass rule missing from %v", rules)
+	}
+
+	// TCP-only profiles: the blanket UDP reject must still come first.
+	confTCP, err := TunConfig(TunOptions{
+		SocksAddr:       "127.0.0.1:2080",
+		ModernDNS:       true,
+		NewDNSFormat:    &yes,
+		EnableIPv6:      &yes,
+		UpstreamTCPOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mTCP map[string]any
+	if err := json.Unmarshal(confTCP, &mTCP); err != nil {
+		t.Fatal(err)
+	}
+	rulesTCP := mTCP["route"].(map[string]any)["rules"].([]any)
+	rejectIdx, bypassIdx := -1, -1
+	for i, r := range rulesTCP {
+		rm := r.(map[string]any)
+		if rm["action"] == "reject" && rejectIdx < 0 {
+			rejectIdx = i
+		}
+		if p, _ := rm["port_range"].([]any); len(p) == 1 && p[0] == "49152:65535" && bypassIdx < 0 {
+			bypassIdx = i
+		}
+	}
+	if rejectIdx < 0 || bypassIdx < 0 || rejectIdx > bypassIdx {
+		t.Fatalf("TCP-only: reject (%d) must precede bypass (%d)", rejectIdx, bypassIdx)
+	}
+}
+
 func TestSingBoxUnifiedTunConfig(t *testing.T) {
 	yes := true
 	p := Profile{

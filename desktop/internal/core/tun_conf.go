@@ -224,6 +224,17 @@ func TunConfig(o TunOptions) ([]byte, error) {
 			rules = append(rules, map[string]any{"network": "udp", "outbound": "block"})
 		}
 	}
+	// High UDP ports stay direct. Latency-sensitive game traffic joins
+	// game servers on UDP 49152-65535 (Roblox); through a datacenter
+	// exit it connects then stalls to a black screen, while the same
+	// client direct works fine. A port rule is used because sing-box
+	// process matching does not fire on the mixed stack (verified
+	// on-host 2026-12-13: renamed-process STUN still exited via the
+	// tunnel). Placed after the TCP-only reject so those profiles keep
+	// their reject-all-UDP semantics.
+	rules = append(rules, map[string]any{
+		"network": []string{"udp"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
+	})
 
 	proxy := map[string]any{"type": "socks", "tag": "proxy", "server": host, "server_port": port}
 	if o.UpstreamTCPOnly {
