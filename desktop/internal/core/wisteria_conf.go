@@ -99,15 +99,16 @@ type WisteriaClientOptions struct {
 
 // validTLSFingerprints mirrors wisteria/internal/tlstransport.FingerprintNames.
 var validTLSFingerprints = map[string]bool{
-	"":            true,
-	"firefox_120": true,
-	"firefox_105": true,
-	"firefox_102": true,
-	"firefox_99":  true,
-	"edge_106":    true,
-	"edge_85":     true,
-	"360_11_0":    true,
-	"qq_11_1":     true,
+	"":                 true,
+	"firefox_148_nopq": true,
+	"firefox_120":      true,
+	"firefox_105":      true,
+	"firefox_102":      true,
+	"firefox_99":       true,
+	"edge_106":         true,
+	"edge_85":          true,
+	"360_11_0":         true,
+	"qq_11_1":          true,
 }
 
 // ValidTLSFingerprint reports whether name is accepted by [client] tls_fingerprint.

@@ -89,7 +89,7 @@ const I18N = {
     "vpn.preset": "Пресет обфускации",
     "set.wpreset": "Пресет wisteria по умолчанию", "set.wpresetNote": "для профилей без своего пресета; применится при следующем подключении",
     "set.quietHealth": "Тихий health", "set.quietHealthNote": "не слать health-пинги, пока идёт приём; экспериментально",
-    "set.intlsShaping": "Дробление старта потока", "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS, экспериментально",
+    "set.intlsShaping": "Дробление старта потока", "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS",
     "set.tlsFingerprint": "TLS-отпечаток (uTLS)", "set.tlsFingerprintNote": "фиксированный ClientHello для transport = tls (по умолчанию Firefox 120)",
     "set.scale": "Масштаб интерфейса", "set.scaleNote": "увеличивает шрифты и элементы на больших экранах",
     "set.customTheme": "Своя тема", "set.ctAccent": "Акцент", "set.ctBg": "Фон", "set.ctCard": "Карточки", "set.ctFg": "Текст", "set.ctMuted": "Второстепенный текст",
@@ -233,7 +233,7 @@ const I18N = {
     "vpn.preset": "Obfuscation preset",
     "set.wpreset": "Default wisteria preset", "set.wpresetNote": "for profiles without their own preset; applies on next connect",
     "set.quietHealth": "Quiet health", "set.quietHealthNote": "no health pings while receiving; experimental",
-    "set.intlsShaping": "Stream-start shaping", "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only, experimental",
+    "set.intlsShaping": "Stream-start shaping", "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only",
     "set.tlsFingerprint": "TLS fingerprint (uTLS)", "set.tlsFingerprintNote": "fixed ClientHello profile for transport = tls (default Firefox 120)",
     "set.scale": "Interface scale", "set.scaleNote": "enlarges fonts and controls on big screens",
     "set.customTheme": "Custom theme", "set.ctAccent": "Accent", "set.ctBg": "Background", "set.ctCard": "Cards", "set.ctFg": "Text", "set.ctMuted": "Muted text",
@@ -1051,6 +1051,7 @@ function renderSettings() {
         <label>${esc(t("set.tlsFingerprint"))}<span class="set-note">${esc(t("set.tlsFingerprintNote"))}</span></label>
         <select id="s-tlsfp">
           <option value="">auto (firefox_120)</option>
+          <option value="firefox_148_nopq">firefox_148_nopq</option>
           <option value="firefox_120">firefox_120</option>
           <option value="firefox_105">firefox_105</option>
           <option value="firefox_102">firefox_102</option>
@@ -1656,6 +1657,8 @@ async function saveSettings(silent) {
     core_vless: g("s-core-vless") ? $("s-core-vless").value : cur.core_vless,
     core_trojan: g("s-core-trojan") ? $("s-core-trojan").value : cur.core_trojan,
     xray_core: g("s-xray") ? $("s-xray").value.trim() : cur.xray_core,
+    engines_xray_migration: !!cur.engines_xray_migration,
+    intls_shaping_v3_migration: !!cur.intls_shaping_v3_migration,
   };
   await api().SaveSettings(next);
   const as = g("s-autostart");

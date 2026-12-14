@@ -89,6 +89,7 @@ PROXY_ENV = (
 KNOWN_PRESETS = {"fast", "balance", "stealth"}
 KNOWN_TLS_FINGERPRINTS = (
     "",
+    "firefox_148_nopq",
     "firefox_120",
     "firefox_105",
     "firefox_102",
@@ -336,8 +337,14 @@ def load_settings() -> dict:
         out = data if isinstance(data, dict) else {}
     except Exception:
         out = {}
-    if "intls_shaping" not in out:
+    if not out.get("intls_shaping_v3_migration"):
+        out["intls_shaping_v3_migration"] = True
         out["intls_shaping"] = True
+        if SETTINGS.exists():
+            try:
+                save_settings(out)
+            except Exception:
+                pass
     return out
 
 
@@ -1543,7 +1550,7 @@ def _build_dns_server(tag: str, raw_addr: str, detour: str | None = None,
         typ, host, port, path = "tcp", "8.8.8.8", None, ""
     elif typ == "local" or not host:
         if detour:
-            typ, host, port, path = "udp", "8.8.8.8", None, ""
+            typ, host, port, path = "tcp", "8.8.8.8", None, ""
         else:
             return {"type": "local", "tag": tag}
     if tcp_only and typ in ("udp", "quic", "h3"):
@@ -1741,7 +1748,9 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
         rules.append(block_rule({"domain_suffix": block_d}))
     if block_c:
         rules.append(block_rule({"ip_cidr": _cidr_list(block_c)}))
-    if has_block and not modern:
+    if unified_tun:
+        rules.append(block_rule({"ip_version": 6}))
+    if (has_block or unified_tun) and not modern:
         outbounds.append({"type": "block", "tag": "block"})
     if rules:
         route["rules"] = rules
@@ -1755,11 +1764,11 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
     if new_dns:
         servers: list[dict] = []
         if unified_tun:
-            eff_dns = remote_dns or "udp://8.8.8.8"
+            eff_dns = remote_dns or "tcp://8.8.8.8"
             servers.append(_build_dns_server("remote", eff_dns, "proxy", new_format=True))
             servers.append({"type": "local", "tag": "local"})
             route["default_domain_resolver"] = "local"
-            cfg["dns"] = {"servers": servers, "final": "remote"}
+            cfg["dns"] = {"servers": servers, "final": "remote", "strategy": "ipv4_only"}
         else:
             if remote_dns:
                 servers.append(_build_dns_server("remote", remote_dns, None, new_format=True))
@@ -1769,8 +1778,11 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
             servers.append({"type": "local", "tag": "local"})
             cfg["dns"] = {"servers": servers}
     elif unified_tun:
-        eff_dns = remote_dns or "udp://8.8.8.8"
-        cfg["dns"] = {"servers": [{"tag": "remote", "address": eff_dns, "detour": "proxy"}]}
+        eff_dns = remote_dns or "tcp://8.8.8.8"
+        cfg["dns"] = {
+            "servers": [{"tag": "remote", "address": eff_dns, "detour": "proxy"}],
+            "strategy": "ipv4_only",
+        }
     elif remote_dns:
         cfg["dns"] = {"servers": [{"tag": "remote", "address": remote_dns}]}
     return cfg
@@ -2261,6 +2273,7 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
         # The Wisteria core's SOCKS is TCP-only: reject UDP immediately so
         # QUIC/HTTP3 falls back instead of stalling for ten seconds.
         rules.append({"network": "udp", "action": "reject"})
+    rules.append({"ip_version": 6, "action": "reject"})
 
     proxy: dict = {
         "type": "socks",
@@ -2275,7 +2288,7 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
     # upstream. A TCP-only upstream cannot use UDP/QUIC DNS transports.
     remote = _build_dns_server(
         "remote",
-        str(settings.get("remote_dns") or ""),
+        str(settings.get("remote_dns") or "").strip() or "tcp://8.8.8.8",
         detour="proxy",
         new_format=True,
         tcp_only=tcp_only,
@@ -2298,6 +2311,7 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
         "dns": {
             "servers": [remote, {"type": "local", "tag": "local"}],
             "final": "remote",
+            "strategy": "ipv4_only",
         },
     }
 
@@ -2355,7 +2369,7 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
     # The shell is a watchdog: sing-box dies with the main core, even when
     # the TUI itself exits after `--connect` (the helper must not outlive
     # its upstream and black-hole the machine).
-    script = ('"$WST_TUN_BIN" run -c "$WST_TUN_CFG" >>"$WST_TUN_LOG" 2>&1 & h=$!; '
+    script = ('"$WST_TUN_BIN" --disable-color run -c "$WST_TUN_CFG" >>"$WST_TUN_LOG" 2>&1 & h=$!; '
               'while kill -0 "$WST_CORE_PID" 2>/dev/null; do '
               'kill -0 "$h" 2>/dev/null || { wait "$h" 2>/dev/null; exit 1; }; '
               'sleep 0.5; done; '
@@ -2445,7 +2459,7 @@ def start_core(p: dict, settings: dict) -> int:
             cfg_path,
             json.dumps(singbox_config(p, settings, unified_tun=unified_tun), ensure_ascii=False, indent=2) + "\n",
         )
-        args = [str(core), "run", "-c", str(cfg_path)]
+        args = [str(core), "--disable-color", "run", "-c", str(cfg_path)]
 
     log_path = RUNTIME / "wisteria-tui-core.log"
     try:
@@ -3093,7 +3107,7 @@ class UI:
             ("route_direct", "Напрямую (route_direct)" if ru else "Direct routes", "str"),
             ("route_block", "Блокировать (route_block)" if ru else "Blocked routes", "str"),
             ("quiet_health", "Тихий health [эксп.]" if ru else "Quiet health [exp]", "bool"),
-            ("intls_shaping", "Дробление старта TLS [эксп.]" if ru else "Intls shaping [exp]", "bool"),
+            ("intls_shaping", "Дробление старта TLS" if ru else "Intls shaping", "bool"),
             ("tls_fingerprint", "TLS-отпечаток [эксп.]" if ru else "TLS fingerprint [exp]", "enum"),
         ]
 

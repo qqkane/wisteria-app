@@ -121,10 +121,13 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 	if len(o.BlockCIDRs) > 0 {
 		rules = append(rules, blockRule(map[string]any{"ip_cidr": normalizeIPCIDRs(o.BlockCIDRs)}))
 	}
+	if o.TunEnabled {
+		rules = append(rules, blockRule(map[string]any{"ip_version": 6}))
+	}
 	if len(rules) > 0 {
 		route["rules"] = rules
 	}
-	if hasBlock && !o.ModernActions {
+	if (hasBlock || o.TunEnabled) && !o.ModernActions {
 		outbounds = append(outbounds, map[string]any{"type": "block", "tag": "block"})
 	}
 	cfg := map[string]any{
@@ -143,7 +146,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 			remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
 			servers = append(servers, remote, map[string]any{"type": "local", "tag": "local"})
 			route["default_domain_resolver"] = "local"
-			cfg["dns"] = map[string]any{"servers": servers, "final": "remote"}
+			cfg["dns"] = map[string]any{"servers": servers, "final": "remote", "strategy": "ipv4_only"}
 		} else {
 			if o.RemoteDNS != "" {
 				remote, _ := buildSingBoxDNSServer("remote", o.RemoteDNS, "", true)
@@ -158,7 +161,8 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 	} else if o.TunEnabled {
 		remoteDNS := firstNonEmpty(o.RemoteDNS, "udp://8.8.8.8")
 		cfg["dns"] = map[string]any{
-			"servers": []any{map[string]any{"tag": "remote", "address": remoteDNS, "detour": "proxy"}},
+			"servers":  []any{map[string]any{"tag": "remote", "address": remoteDNS, "detour": "proxy"}},
+			"strategy": "ipv4_only",
 		}
 	} else if o.RemoteDNS != "" {
 		// Resolve the outbound SERVER's own domain through the chosen DNS.

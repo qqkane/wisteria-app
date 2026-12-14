@@ -81,7 +81,7 @@ func pumpPipeTail(r interface{ Read([]byte) (int, error) }, tag string, ring *Lo
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	for sc.Scan() {
-		line := sc.Text()
+		line := stripANSI(sc.Text())
 		if tail != nil {
 			tail.add(line)
 		}

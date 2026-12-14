@@ -73,6 +73,11 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
             wmod.wisteria_toml(prof, "127.0.0.1:2080", True, "stealth",
                                client_opts={"tls_fingerprint": "chrome_bogus"})
 
+        self.assertIn("firefox_148_nopq", wmod.KNOWN_TLS_FINGERPRINTS)
+        toml_npq = wmod.wisteria_toml(prof, "127.0.0.1:2080", True, "stealth",
+                                      client_opts={"tls_fingerprint": "firefox_148_nopq"})
+        self.assertIn('tls_fingerprint = "firefox_148_nopq"', toml_npq)
+
     def test_parse_bundle_preserves_lvl_obf_pow(self):
         pub = base64.b64encode(b"C" * 32).decode()
         payload = {
@@ -144,6 +149,16 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
             hijack_idx = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
             self.assertLess(proc_idx, hijack_idx)
             self.assertEqual(rules[proc_idx]["process_path"], [str(real_core.resolve())])
+            self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
+            self.assertEqual(rules[-1], {"ip_version": 6, "action": "reject"})
+
+            # Default remote_dns (when omitted) must be tcp://8.8.8.8 to work with pre-v3.0 servers.
+            settings_def = {k: v for k, v in settings.items() if k != "remote_dns"}
+            cfg_def = wmod.tun_config(prof, settings_def, SINGBOX_BIN, sym_core, enable_ipv6=True)
+            remote_srv = cfg_def["dns"]["servers"][0]
+            self.assertEqual(remote_srv["type"], "tcp")
+            self.assertEqual(remote_srv["server"], "8.8.8.8")
+            self.assertEqual(cfg_def["dns"]["strategy"], "ipv4_only")
 
             cfg_file = td_p / "tun.json"
             cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
@@ -180,6 +195,10 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
         cfg = wmod.singbox_config(prof, settings, unified_tun=True)
         self.assertEqual([i["type"] for i in cfg["inbounds"]], ["mixed", "tun"])
         self.assertEqual(cfg["dns"]["final"], "remote")
+        self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
+        self.assertEqual(cfg["dns"]["servers"][0]["type"], "tcp")
+        self.assertEqual(cfg["dns"]["servers"][0]["server"], "8.8.8.8")
+        self.assertIn({"ip_version": 6, "action": "reject"}, cfg["route"]["rules"])
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
             json.dump(cfg, tf)
             tmp_path = tf.name
@@ -480,6 +499,34 @@ class TestWisteriaTUINavigation(unittest.TestCase):
         self.assertIn("[↵ On]", rendered_narrow)
         for _y, x, t in scr.calls:
             self.assertLessEqual(x + len(t), 68)
+
+    def test_intls_shaping_v3_migration_and_label(self):
+        app, _ = self._make_app()
+        labels = {k: lbl for k, lbl, _ in app._settings_items()}
+        self.assertNotIn("[exp]", labels["intls_shaping"].lower())
+        app.lang = "ru"
+        labels_ru = {k: lbl for k, lbl, _ in app._settings_items()}
+        self.assertNotIn("эксп", labels_ru["intls_shaping"].lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            old_cfg, old_settings = wmod.CFG, wmod.SETTINGS
+            try:
+                wmod.CFG = Path(td)
+                wmod.SETTINGS = Path(td) / "settings.json"
+                # Upgrading v2.x settings with persisted intls_shaping=False
+                wmod.SETTINGS.write_text(json.dumps({"intls_shaping": False}), encoding="utf-8")
+                s1 = wmod.load_settings()
+                self.assertTrue(s1["intls_shaping"])
+                self.assertTrue(s1["intls_shaping_v3_migration"])
+
+                # User explicitly disables intls_shaping after migration: must stay False
+                s1["intls_shaping"] = False
+                wmod.save_settings(s1)
+                s2 = wmod.load_settings()
+                self.assertFalse(s2["intls_shaping"])
+                self.assertTrue(s2["intls_shaping_v3_migration"])
+            finally:
+                wmod.CFG, wmod.SETTINGS = old_cfg, old_settings
 
 
 if __name__ == "__main__":

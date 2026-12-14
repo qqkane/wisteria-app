@@ -69,6 +69,16 @@ func TestWisteriaTOMLJitterPowAndClientKnobs(t *testing.T) {
 		t.Fatal("unknown tls_fingerprint must fail validation")
 	}
 
+	outNPQ, err := WisteriaTOMLWithClient(p, "127.0.0.1:2080", "", true, WisteriaClientOptions{
+		TLSFingerprint: "firefox_148_nopq",
+	})
+	if err != nil {
+		t.Fatalf("firefox_148_nopq must be accepted: %v", err)
+	}
+	if !strings.Contains(outNPQ, `tls_fingerprint = "firefox_148_nopq"`) {
+		t.Errorf("missing firefox_148_nopq in:\n%s", outNPQ)
+	}
+
 	parsed, err := ParseWisteriaTOML(out2)
 	if err != nil {
 		t.Fatalf("round-trip ParseWisteriaTOML: %v", err)
@@ -269,6 +279,19 @@ func TestSingBoxUnifiedTunConfig(t *testing.T) {
 	if m["dns"].(map[string]any)["final"] != "remote" {
 		t.Fatalf("dns.final = %v", m["dns"])
 	}
+	if m["dns"].(map[string]any)["strategy"] != "ipv4_only" {
+		t.Fatalf("dns.strategy = %v, want ipv4_only", m["dns"])
+	}
+	hasV6Reject := false
+	for _, r := range m["route"].(map[string]any)["rules"].([]any) {
+		rm := r.(map[string]any)
+		if v, ok := rm["ip_version"].(float64); ok && v == 6 && rm["action"] == "reject" {
+			hasV6Reject = true
+		}
+	}
+	if !hasV6Reject {
+		t.Fatalf("unified tun missing ip_version=6 reject rule: %v", m["route"])
+	}
 	if sb := FindCore("sing-box"); sb != "" {
 		cfgPath := filepath.Join(t.TempDir(), "unified.json")
 		if err := os.WriteFile(cfgPath, conf, 0o600); err != nil {
@@ -276,6 +299,104 @@ func TestSingBoxUnifiedTunConfig(t *testing.T) {
 		}
 		if out, err := exec.Command(sb, "check", "-c", cfgPath).CombinedOutput(); err != nil {
 			t.Fatalf("sing-box check failed: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestTunConfigIPv6RejectStrategyAndANSI(t *testing.T) {
+	yes := true
+	no := false
+	conf, err := TunConfig(TunOptions{
+		SocksAddr:    "127.0.0.1:2080",
+		ServerIPs:    []string{"203.0.113.7"},
+		ModernDNS:    true,
+		NewDNSFormat: &yes,
+		EnableIPv6:   &yes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(conf, &m); err != nil {
+		t.Fatal(err)
+	}
+	dns := m["dns"].(map[string]any)
+	if dns["strategy"] != "ipv4_only" {
+		t.Fatalf("modern dns.strategy = %v, want ipv4_only", dns["strategy"])
+	}
+	rules := m["route"].(map[string]any)["rules"].([]any)
+	loopIdx, v6Idx := -1, -1
+	for i, r := range rules {
+		rm := r.(map[string]any)
+		if cidrs, ok := rm["ip_cidr"].([]any); ok && len(cidrs) == 2 && cidrs[1] == "::1/128" && loopIdx < 0 {
+			loopIdx = i
+		}
+		if v, ok := rm["ip_version"].(float64); ok && v == 6 && rm["action"] == "reject" {
+			v6Idx = i
+		}
+	}
+	if loopIdx < 0 || v6Idx < 0 || v6Idx <= loopIdx {
+		t.Fatalf("ip_version=6 reject (%d) must follow loopback (%d) in %v", v6Idx, loopIdx, rules)
+	}
+	if sb := FindCore("sing-box"); sb != "" {
+		cfgPath := filepath.Join(t.TempDir(), "tun.json")
+		if err := os.WriteFile(cfgPath, conf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(sb, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check failed: %v\n%s", err, out)
+		}
+	}
+
+	// Legacy (<1.11): strategy=ipv4_only in dns, ip_version=6 -> block, and block outbound emitted.
+	confLeg, err := TunConfig(TunOptions{
+		SocksAddr:    "127.0.0.1:2080",
+		ModernDNS:    false,
+		NewDNSFormat: &no,
+		EnableIPv6:   &yes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mLeg map[string]any
+	if err := json.Unmarshal(confLeg, &mLeg); err != nil {
+		t.Fatal(err)
+	}
+	if mLeg["dns"].(map[string]any)["strategy"] != "ipv4_only" {
+		t.Fatalf("legacy dns.strategy = %v, want ipv4_only", mLeg["dns"])
+	}
+	hasBlockOut := false
+	for _, o := range mLeg["outbounds"].([]any) {
+		if o.(map[string]any)["tag"] == "block" && o.(map[string]any)["type"] == "block" {
+			hasBlockOut = true
+		}
+	}
+	if !hasBlockOut {
+		t.Fatalf("legacy config must emit block outbound for ip_version=6 rule: %v", mLeg["outbounds"])
+	}
+	hasLegacyV6 := false
+	for _, r := range mLeg["route"].(map[string]any)["rules"].([]any) {
+		rm := r.(map[string]any)
+		if v, ok := rm["ip_version"].(float64); ok && v == 6 && rm["outbound"] == "block" {
+			hasLegacyV6 = true
+		}
+	}
+	if !hasLegacyV6 {
+		t.Fatalf("legacy config missing ip_version=6 block rule: %v", mLeg["route"])
+	}
+
+	// Log pipes must strip ANSI escape codes so Desktop logs stay clean.
+	ring := NewLogRing(16)
+	tail := &lineTail{}
+	pumpPipeTail(strings.NewReader("\x1b[31mFATAL\x1b[0m[0000] boom\n"), "tun", ring, tail)
+	pumpPipe(strings.NewReader("\x1b[33mWARN\x1b[0m[0001] msg\n"), "core", ring, nil)
+	snap := ring.Snapshot(0)
+	if len(snap) != 2 {
+		t.Fatalf("got %d log lines, want 2", len(snap))
+	}
+	for _, l := range snap {
+		if strings.Contains(l.Text, "\x1b[") {
+			t.Errorf("ANSI escape leaked into LogRing: %q", l.Text)
 		}
 	}
 }

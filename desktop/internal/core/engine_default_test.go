@@ -1,6 +1,10 @@
 package core
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestEngineDefaultsXray(t *testing.T) {
 	// Fresh install: no saved choices — xray across the family.
@@ -37,5 +41,43 @@ func TestEngineDefaultsXray(t *testing.T) {
 	}
 	if kept.CoreVmess != "xray" {
 		t.Errorf("post-migration xray choice must be kept, got %q", kept.CoreVmess)
+	}
+}
+
+func TestIntlsShapingV3Migration(t *testing.T) {
+	// Fresh install: zero-value Settings migrates once to intls_shaping = true.
+	fresh := Settings{}
+	fresh.defaults()
+	if !fresh.IntlsShaping || !fresh.IntlsShapingV3Migration {
+		t.Fatalf("fresh defaults must enable intls_shaping and set marker: %+v", fresh)
+	}
+
+	// Upgrading v2.x settings with persisted intls_shaping=false: flips once to true.
+	old := Settings{IntlsShaping: false}
+	old.defaults()
+	if !old.IntlsShaping || !old.IntlsShapingV3Migration {
+		t.Fatalf("v2.x upgrade must enable intls_shaping once: %+v", old)
+	}
+
+	// Post-migration deliberate disable must be preserved.
+	kept := Settings{IntlsShaping: false, IntlsShapingV3Migration: true}
+	kept.defaults()
+	if kept.IntlsShaping {
+		t.Fatal("post-migration explicit intls_shaping=false must be preserved")
+	}
+
+	// Service LoadSettings + SaveSettings preserves migration marker even if UI omits it.
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte(`{"intls_shaping": false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Dirs{Data: dataDir, Runtime: t.TempDir()}, NewLogRing(16), nil)
+	loaded := svc.LoadSettings()
+	if !loaded.IntlsShaping || !loaded.IntlsShapingV3Migration {
+		t.Fatalf("LoadSettings did not migrate v2.x settings: %+v", loaded)
+	}
+	saved := svc.SaveSettings(Settings{IntlsShaping: false})
+	if saved.IntlsShaping || !saved.IntlsShapingV3Migration {
+		t.Fatalf("SaveSettings must preserve marker and keep explicit false: %+v", saved)
 	}
 }

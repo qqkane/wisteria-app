@@ -147,6 +147,8 @@ type Settings struct {
 
 	// One-shot marker: engines already migrated to the xray default (v1.1.3).
 	EnginesXrayMigration bool `json:"engines_xray_migration"`
+	// One-shot marker: intls_shaping enabled by default on v3.0 upgrade.
+	IntlsShapingV3Migration bool `json:"intls_shaping_v3_migration"`
 
 	// Routing (in addition to BypassLAN): lists of domains and IP/CIDRs that
 	// bypass the tunnel or are blocked outright, one per line (or separated
@@ -273,6 +275,12 @@ func (s *Settings) defaults() {
 		if !knownEngines[s.MPCore] || s.MPCore == "sing-box" {
 			s.MPCore = "xray"
 		}
+	}
+	// One-shot migration (v3.0): intls_shaping is now enabled by default for
+	// upgrading v2.x users. A deliberate disable after migration is preserved.
+	if !s.IntlsShapingV3Migration {
+		s.IntlsShapingV3Migration = true
+		s.IntlsShaping = true
 	}
 	if s.TunStack != "gvisor" && s.TunStack != "system" {
 		s.TunStack = "mixed"
@@ -455,6 +463,12 @@ func (s *Service) LoadSettings() Settings {
 func (s *Service) SaveSettings(set Settings) Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.settings.EnginesXrayMigration {
+		set.EnginesXrayMigration = true
+	}
+	if s.settings.IntlsShapingV3Migration {
+		set.IntlsShapingV3Migration = true
+	}
 	set.defaults()
 	s.settings = set
 	data, err := jsonMarshalIndent(set)
@@ -818,7 +832,7 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile, 
 	if err := os.WriteFile(confFile, conf, 0o600); err != nil {
 		return "", nil, "", "", false, err
 	}
-	return core, []string{"run", "-c", confFile}, confFile, workDir, unifiedTun, nil
+	return core, []string{"--disable-color", "run", "-c", confFile}, confFile, workDir, unifiedTun, nil
 }
 
 func (s *Service) supervise(sess *session, ctx context.Context, cancel context.CancelFunc) {
@@ -1349,7 +1363,7 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 	if err := os.WriteFile(confFile, conf, 0o600); err != nil {
 		return nil, err
 	}
-	tcmd := exec.CommandContext(ctx, singbox, "run", "-c", confFile)
+	tcmd := exec.CommandContext(ctx, singbox, "--disable-color", "run", "-c", confFile)
 	hideConsole(tcmd)
 	// confFile is absolute, so the working directory is free to follow the
 	// DLL: Windows resolves wintun.dll against the process directory before
@@ -1560,7 +1574,7 @@ func pumpPipe(r interface{ Read([]byte) (int, error) }, tag string, ring *LogRin
 		if onLine != nil && onLine(line) {
 			continue
 		}
-		ring.Add(tag, line)
+		ring.Add(tag, stripANSI(line))
 	}
 }
 

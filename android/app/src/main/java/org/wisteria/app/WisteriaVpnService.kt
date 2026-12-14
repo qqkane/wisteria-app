@@ -309,6 +309,11 @@ class WisteriaVpnService : VpnService() {
                 if (mapped == "connected") {
                     reconnectStep = 0
                     reconnectQueued.set(false)
+                    runCatching {
+                        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                        val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
+                        setUnderlyingNetworks(if (nets.isNotEmpty()) nets.toTypedArray() else null)
+                    }
                     WisteriaBridgeHolder.instance?.onConnectedCheckIP()
                 }
                 if (mapped == "connecting") reconnectQueued.set(false)

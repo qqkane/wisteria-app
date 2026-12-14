@@ -49,6 +49,7 @@ class AndroidStore(private val context: Context) {
                "no_update_check":false,"listen_all":false,"bypass_lan":false,
                "no_bypass_ru":false,"wisteria_direct_cidrs":"",
                "wisteria_preset":"stealth","quiet_health":false,"intls_shaping":true,
+               "intls_shaping_v3_migration":true,"tls_fingerprint":"",
                "split_mode":"off","split_apps":[],
                "remote_dns":"","log_level":"warn","mem_limit_mb":0,"mp_core":"",
                "core_ss":"sing-box","core_vmess":"sing-box","core_vless":"sing-box",
@@ -270,6 +271,11 @@ class AndroidStore(private val context: Context) {
             return try {
                 val saved = JSONObject(raw)
                 saved.keys().forEach { k -> out.put(k, saved.opt(k)) }
+                if (!out.optBoolean("intls_shaping_v3_migration", false)) {
+                    out.put("intls_shaping_v3_migration", true)
+                    out.put("intls_shaping", true)
+                    prefs.edit().putString("settings", out.toString()).apply()
+                }
                 out
             } catch (_: Exception) {
                 out
@@ -279,6 +285,9 @@ class AndroidStore(private val context: Context) {
 
     fun saveSettings(next: JSONObject) {
         synchronized(STORE_LOCK) {
+            if (!next.has("intls_shaping_v3_migration")) {
+                next.put("intls_shaping_v3_migration", true)
+            }
             prefs.edit().putString("settings", next.toString()).apply()
         }
     }

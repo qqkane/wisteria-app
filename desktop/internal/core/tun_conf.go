@@ -150,7 +150,6 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	serverCIDRs := normalizeIPCIDRs(o.ServerIPs)
 	directCIDRs := normalizeIPCIDRs(o.DirectCIDRs)
 	blockCIDRs := normalizeIPCIDRs(o.BlockCIDRs)
-	hasBlock := len(o.BlockDomains) > 0 || len(blockCIDRs) > 0
 
 	in := buildTunInbound(o)
 
@@ -236,6 +235,11 @@ func TunConfig(o TunOptions) ([]byte, error) {
 		"network": []string{"udp"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
 	})
 
+	// Reject remaining IPv6 traffic before final: proxy so literal IPv6 /
+	// ipv6hint destinations fail fast in 0ms on IPv4-only exits while keeping
+	// fdfe:dcba:9876::1/126 on the TUN to prevent IPv6 leaks.
+	rules = append(rules, blockRule(map[string]any{"ip_version": 6}))
+
 	proxy := map[string]any{"type": "socks", "tag": "proxy", "server": host, "server_port": port}
 	if o.UpstreamTCPOnly {
 		proxy["network"] = "tcp"
@@ -246,10 +250,8 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	}
 	if !o.ModernDNS {
 		outbounds = append(outbounds, map[string]any{"type": "dns", "tag": "dns-out"})
-	}
-	if (o.UpstreamTCPOnly || hasBlock) && !o.ModernDNS {
-		// The legacy generator has no reject action; the block outbound is
-		// the 1.10 way to drop the same UDP/blocked traffic.
+		// Legacy sing-box (< 1.11) uses the block outbound for ip_version=6,
+		// UDP reject, and user block rules (no route "reject" action yet).
 		outbounds = append(outbounds, map[string]any{"type": "block", "tag": "block"})
 	}
 
@@ -258,7 +260,11 @@ func TunConfig(o TunOptions) ([]byte, error) {
 		"auto_detect_interface": true,
 	}
 
-	dns := map[string]any{}
+	dns := map[string]any{
+		// Avoid handing out AAAA records for tunneled traffic when the exit
+		// VPS is IPv4-only (prevents Happy Eyeballs / QUIC IPv6 blackholes).
+		"strategy": "ipv4_only",
+	}
 	if newDNS {
 		if !o.ModernDNS {
 			prefix := []any{map[string]any{"action": "sniff"}}

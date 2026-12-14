@@ -86,7 +86,9 @@ const I18N = {
     "set.quietHealth": "Тихий health",
     "set.quietHealthNote": "не слать health-пинги, пока идёт приём; экспериментально",
     "set.intlsShaping": "Дробление старта потока",
-    "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS, экспериментально",
+    "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS",
+    "set.tlsFingerprint": "TLS-отпечаток (uTLS)",
+    "set.tlsFingerprintNote": "фиксированный ClientHello для transport = tls (по умолчанию Firefox 120)",
     "sec.split": "Split-tunnel по приложениям",
     "set.splitMode": "Режим",
     "set.splitOff": "Весь трафик в туннель",
@@ -246,7 +248,9 @@ const I18N = {
     "set.quietHealth": "Quiet health",
     "set.quietHealthNote": "no health pings while receiving; experimental",
     "set.intlsShaping": "Stream-start shaping",
-    "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only, experimental",
+    "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only",
+    "set.tlsFingerprint": "TLS fingerprint (uTLS)",
+    "set.tlsFingerprintNote": "fixed ClientHello profile for transport = tls (default Firefox 120)",
     "sec.split": "Per-app split tunnel",
     "set.splitMode": "Mode",
     "set.splitOff": "All traffic through the tunnel",
@@ -1067,6 +1071,19 @@ function renderSettings() {
         <label class="switch"><input id="s-quiethealth" type="checkbox"/><span class="slider"></span></label>
         <label>${esc(t("set.intlsShaping"))}<span class="set-note">${esc(t("set.intlsShapingNote"))}</span></label>
         <label class="switch"><input id="s-intlsshaping" type="checkbox"/><span class="slider"></span></label>
+        <label>${esc(t("set.tlsFingerprint"))}<span class="set-note">${esc(t("set.tlsFingerprintNote"))}</span></label>
+        <select id="s-tlsfp">
+          <option value="">auto (firefox_120)</option>
+          <option value="firefox_148_nopq">firefox_148_nopq</option>
+          <option value="firefox_120">firefox_120</option>
+          <option value="firefox_105">firefox_105</option>
+          <option value="firefox_102">firefox_102</option>
+          <option value="firefox_99">firefox_99</option>
+          <option value="edge_106">edge_106</option>
+          <option value="edge_85">edge_85</option>
+          <option value="360_11_0">360_11_0</option>
+          <option value="qq_11_1">qq_11_1</option>
+        </select>
       </div>
     </div>
     <div class="settings-section">
@@ -1713,6 +1730,7 @@ async function fillSettingsForm(s) {
   setv("s-wist-preset", s.wisteria_preset || "stealth");
   setc("s-quiethealth", s.quiet_health);
   setc("s-intlsshaping", s.intls_shaping);
+  setv("s-tlsfp", s.tls_fingerprint || "");
   setv("s-splitmode", S.splitMode);
   renderSplitList();
   setv("s-remotedns", s.remote_dns || "");
@@ -1781,6 +1799,8 @@ async function saveSettings(opts) {
     wisteria_preset: g("s-wist-preset") ? $("s-wist-preset").value : (cur.wisteria_preset || "stealth"),
     quiet_health: g("s-quiethealth") ? $("s-quiethealth").checked : cur.quiet_health,
     intls_shaping: g("s-intlsshaping") ? $("s-intlsshaping").checked : cur.intls_shaping,
+    intls_shaping_v3_migration: cur.intls_shaping_v3_migration !== false,
+    tls_fingerprint: g("s-tlsfp") ? $("s-tlsfp").value : (cur.tls_fingerprint || ""),
     split_mode: S.splitMode,
     split_apps: S.splitApps,
     remote_dns: g("s-remotedns") ? $("s-remotedns").value.trim() : cur.remote_dns,
