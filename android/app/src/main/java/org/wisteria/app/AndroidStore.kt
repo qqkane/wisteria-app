@@ -271,7 +271,7 @@ class AndroidStore(private val context: Context) {
             return try {
                 val saved = JSONObject(raw)
                 saved.keys().forEach { k -> out.put(k, saved.opt(k)) }
-                if (!out.optBoolean("intls_shaping_v3_migration", false)) {
+                if (!saved.optBoolean("intls_shaping_v3_migration", false)) {
                     out.put("intls_shaping_v3_migration", true)
                     out.put("intls_shaping", true)
                     prefs.edit().putString("settings", out.toString()).apply()
