@@ -400,3 +400,18 @@ func TestTunConfigIPv6RejectStrategyAndANSI(t *testing.T) {
 		}
 	}
 }
+
+func TestAppImageCoreUpgrade(t *testing.T) {
+	for _, tc := range []struct{ local, bundled, want string }{
+		{"3.0.1", "3.0.3", "bundle"},
+		{"3.0.3", "3.0.3", "local"},
+		{"3.0.10", "3.0.3", "local"},
+		{"", "3.0.3", "local"},
+		{"3.0.1", "", "local"},
+	} {
+		versions := map[string]string{"local": tc.local, "bundle": tc.bundled}
+		if got := preferNewerClient("local", "bundle", func(s string) string { return versions[s] }); got != tc.want {
+			t.Errorf("%+v: got %s", tc, got)
+		}
+	}
+}

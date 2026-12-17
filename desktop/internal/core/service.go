@@ -711,7 +711,10 @@ func (s *Service) prepareCore(p Profile) (core string, args []string, confFile, 
 	confFile = filepath.Join(s.dirs.Runtime, "profile-"+p.ID+
 		map[bool]string{true: ".toml", false: ".json"}[p.Type == TWisteria])
 	if p.Type == TWisteria {
-		core = firstNonEmpty(cleanCorePath(s.settings.WisteriaCore), FindCore("wisteria-client"))
+		core = cleanCorePath(s.settings.WisteriaCore)
+		if core == "" {
+			core = FindCore("wisteria-client")
+		}
 		if err := checkCorePath(core); err != nil {
 			return "", nil, "", "", false, err
 		}
@@ -1720,16 +1723,20 @@ func checkPortFree(addr string) error {
 
 // FindCore resolves a core binary: the writable bin/ (a downloaded copy) →
 // bin/ next to the app → the app dir → PATH. On a writable exe dir the
-// first two coincide; on an AppImage the downloaded copy lives in the user
-// config dir and shadows nothing, while the bundled core is still found in
-// the exe-dir candidates.
+// first two coincide. For AppImage prefer the bundled Wisteria client over
+// a known older downloaded release left in the user's config directory.
 func FindCore(name string) string {
-	for _, cand := range []string{
-		filepath.Join(BinDir(), name+exeSuffix),
-	} {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
+	local := filepath.Join(BinDir(), name+exeSuffix)
+	if st, err := os.Stat(local); err == nil && !st.IsDir() {
+		if name == "wisteria-client" && AppImagePath() != "" {
+			if exe, err := os.Executable(); err == nil {
+				bundled := filepath.Join(filepath.Dir(exe), "bin", name+exeSuffix)
+				if bundled != local {
+					return preferNewerClient(local, bundled, probeVersion)
+				}
+			}
 		}
+		return local
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
@@ -1746,6 +1753,14 @@ func FindCore(name string) string {
 		return p
 	}
 	return ""
+}
+
+func preferNewerClient(local, bundled string, version func(string) string) string {
+	a, b := version(local), version(bundled)
+	if a != "" && b != "" && CompareVersions(b, a) > 0 {
+		return bundled
+	}
+	return local
 }
 
 // cleanCorePath normalizes a user-typed core path. Windows "Copy as path"
