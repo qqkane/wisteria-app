@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "3.0.5"
+TUI_VERSION = "3.0.6"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -1749,6 +1749,7 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
     if block_c:
         rules.append(block_rule({"ip_cidr": _cidr_list(block_c)}))
     if unified_tun:
+        rules.append(block_rule({"network": ["udp"], "port": [443]}))
         rules.append(block_rule({"ip_version": 6}))
     if (has_block or unified_tun) and not modern:
         outbounds.append({"type": "block", "tag": "block"})
@@ -2255,10 +2256,6 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
     ]
     if server_cidrs:
         rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
-    # High UDP ports direct: Roblox game servers (49152-65535) stall to
-    # a black screen through a datacenter exit; sing-box process
-    # matching does not fire on the mixed stack (verified on-host).
-    rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
     if bypass_lan:
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:
@@ -2273,6 +2270,14 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
         # The Wisteria core's SOCKS is TCP-only: reject UDP immediately so
         # QUIC/HTTP3 falls back instead of stalling for ten seconds.
         rules.append({"network": "udp", "action": "reject"})
+    # High UDP ports direct: Roblox game servers (49152-65535) stall to
+    # a black screen through a datacenter exit; sing-box process
+    # matching does not fire on the mixed stack (verified on-host).
+    # Placed after the TCP-only reject to match Desktop tun_conf.go.
+    rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
+    # Reject QUIC (UDP/443) so apps fall back immediately to HTTP/2 over TCP
+    # instead of stalling on QUIC-over-TCP when StreamUDP is enabled.
+    rules.append({"network": ["udp"], "port": [443], "action": "reject"})
     rules.append({"ip_version": 6, "action": "reject"})
 
     proxy: dict = {

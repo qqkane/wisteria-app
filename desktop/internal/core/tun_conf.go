@@ -235,6 +235,11 @@ func TunConfig(o TunOptions) ([]byte, error) {
 		"network": []string{"udp"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
 	})
 
+	// Reject QUIC (UDP/443) before final: proxy even when StreamUDP is
+	// enabled so browsers/apps fall back immediately to HTTP/2 over TCP
+	// instead of stalling on QUIC-over-TCP encapsulation.
+	rules = append(rules, blockRule(map[string]any{"network": []string{"udp"}, "port": []int{443}}))
+
 	// Reject remaining IPv6 traffic before final: proxy so literal IPv6 /
 	// ipv6hint destinations fail fast in 0ms on IPv4-only exits while keeping
 	// fdfe:dcba:9876::1/126 on the TUN to prevent IPv6 leaks.
