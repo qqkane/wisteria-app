@@ -223,16 +223,15 @@ func TunConfig(o TunOptions) ([]byte, error) {
 			rules = append(rules, map[string]any{"network": "udp", "outbound": "block"})
 		}
 	}
-	// High UDP ports stay direct. Latency-sensitive game traffic joins
-	// game servers on UDP 49152-65535 (Roblox); through a datacenter
-	// exit it connects then stalls to a black screen, while the same
-	// client direct works fine. A port rule is used because sing-box
-	// process matching does not fire on the mixed stack (verified
-	// on-host 2026-12-13: renamed-process STUN still exited via the
-	// tunnel). Placed after the TCP-only reject so those profiles keep
-	// their reject-all-UDP semantics.
+	// Keep Roblox's own UDMUX/RbxTransport subnet (128.116.0.0/16, UDP
+	// 49152-65535) direct to avoid extra tunnel jitter/stalls on those
+	// servers. Scoping strictly to 128.116.0.0/16 keeps AWS EC2 RakNet
+	// game servers (eu-central-1, blocked/dropped direct by Russian ISPs
+	// after ~20s with Error 277) and Discord Voice/WebRTC (UDP 50000-65535)
+	// inside the VPN tunnel. Placed after the TCP-only reject so TCP-only
+	// profiles keep their reject-all-UDP semantics.
 	rules = append(rules, map[string]any{
-		"network": []string{"udp"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
+		"network": []string{"udp"}, "ip_cidr": []string{"128.116.0.0/16"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
 	})
 
 	// Reject QUIC (UDP/443) before final: proxy even when StreamUDP is

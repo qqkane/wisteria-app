@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "3.0.6"
+TUI_VERSION = "3.0.7"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -1725,10 +1725,10 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
         rules.append({"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"})
         if server_cidrs:
             rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
-        # High UDP ports direct: Roblox game servers (49152-65535) stall
-        # to a black screen through a datacenter exit; sing-box process
-        # matching does not fire on the mixed stack (Go generator parity).
-        rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
+        # Scope Roblox direct bypass strictly to Roblox UDMUX (128.116.0.0/16)
+        # so AWS EC2 RakNet servers (blocked direct with Error 277) and
+        # Discord Voice/WebRTC (UDP 50000-65535) stay inside the VPN tunnel.
+        rules.append({"network": ["udp"], "ip_cidr": ["128.116.0.0/16"], "port_range": ["49152:65535"], "outbound": "direct"})
     if settings.get("bypass_lan"):
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:
@@ -2270,11 +2270,11 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
         # The Wisteria core's SOCKS is TCP-only: reject UDP immediately so
         # QUIC/HTTP3 falls back instead of stalling for ten seconds.
         rules.append({"network": "udp", "action": "reject"})
-    # High UDP ports direct: Roblox game servers (49152-65535) stall to
-    # a black screen through a datacenter exit; sing-box process
-    # matching does not fire on the mixed stack (verified on-host).
+    # Scope Roblox direct bypass strictly to Roblox UDMUX (128.116.0.0/16)
+    # so AWS EC2 RakNet servers (blocked direct with Error 277) and
+    # Discord Voice/WebRTC (UDP 50000-65535) stay inside the VPN tunnel.
     # Placed after the TCP-only reject to match Desktop tun_conf.go.
-    rules.append({"network": ["udp"], "port_range": ["49152:65535"], "outbound": "direct"})
+    rules.append({"network": ["udp"], "ip_cidr": ["128.116.0.0/16"], "port_range": ["49152:65535"], "outbound": "direct"})
     # Reject QUIC (UDP/443) so apps fall back immediately to HTTP/2 over TCP
     # instead of stalling on QUIC-over-TCP when StreamUDP is enabled.
     rules.append({"network": ["udp"], "port": [443], "action": "reject"})

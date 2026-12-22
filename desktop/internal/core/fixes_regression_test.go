@@ -178,9 +178,10 @@ func TestTunConfigProcessPathBeforeHijackDNSAndRoutes(t *testing.T) {
 	}
 }
 
-// TestTunConfigRobloxUDPBypass: high UDP ports (Roblox game servers,
-// 49152-65535) must route direct, after the TCP-only reject block so
-// TCP-only profiles keep their semantics.
+// TestTunConfigRobloxUDPBypass: Roblox's own UDMUX range (128.116.0.0/16,
+// UDP 49152-65535) must route direct without leaking AWS game servers or
+// Discord Voice/WebRTC, placed after the TCP-only reject block so TCP-only
+// profiles keep their semantics.
 func TestTunConfigRobloxUDPBypass(t *testing.T) {
 	yes := true
 	conf, err := TunConfig(TunOptions{
@@ -202,12 +203,13 @@ func TestTunConfigRobloxUDPBypass(t *testing.T) {
 		rm := r.(map[string]any)
 		port, _ := rm["port_range"].([]any)
 		netw, _ := rm["network"].([]any)
-		if len(port) == 1 && port[0] == "49152:65535" && len(netw) == 1 && netw[0] == "udp" && rm["outbound"] == "direct" {
+		cidr, _ := rm["ip_cidr"].([]any)
+		if len(port) == 1 && port[0] == "49152:65535" && len(netw) == 1 && netw[0] == "udp" && len(cidr) == 1 && cidr[0] == "128.116.0.0/16" && rm["outbound"] == "direct" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("49152:65535/udp direct bypass rule missing from %v", rules)
+		t.Fatalf("scoped 128.116.0.0/16 49152:65535/udp direct bypass rule missing from %v", rules)
 	}
 
 	// TCP-only profiles: the blanket UDP reject must still come first.

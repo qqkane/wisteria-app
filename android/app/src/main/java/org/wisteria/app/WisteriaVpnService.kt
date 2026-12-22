@@ -124,6 +124,8 @@ class WisteriaVpnService : VpnService() {
     @Volatile
     private var lastActiveNetHandle: Long? = null
     @Volatile
+    private var lastUnderlyingHandles: List<Long>? = null
+    @Volatile
     private var lastLinkSignature: String? = null
     @Volatile
     private var lastNetAvailable: Boolean = true
@@ -312,7 +314,7 @@ class WisteriaVpnService : VpnService() {
                     runCatching {
                         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                         val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
-                        setUnderlyingNetworks(if (nets.isNotEmpty()) nets.toTypedArray() else null)
+                        updateUnderlyingNetworks(nets)
                     }
                     WisteriaBridgeHolder.instance?.onConnectedCheckIP()
                 }
@@ -682,7 +684,7 @@ class WisteriaVpnService : VpnService() {
             val hasNet = nets.isNotEmpty()
             lastNetAvailable = hasNet
             if (nets.isNotEmpty()) {
-                runCatching { setUnderlyingNetworks(nets.toTypedArray()) }
+                runCatching { updateUnderlyingNetworks(nets, force = true) }
             }
             Mobile.setNetworkAvailable(hasNet)
             Mobile.start(cfg.toString(), fd.fd.toLong(), callback)
@@ -844,6 +846,13 @@ class WisteriaVpnService : VpnService() {
         boxNetCallback = null
     }
 
+    private fun updateUnderlyingNetworks(nets: List<Network>, force: Boolean = false) {
+        val handles = nets.map { it.networkHandle }
+        if (!force && handles == lastUnderlyingHandles) return
+        lastUnderlyingHandles = handles
+        setUnderlyingNetworks(if (nets.isNotEmpty()) nets.toTypedArray() else null)
+    }
+
     private fun linkSignature(cm: ConnectivityManager, net: Network): String {
         val lp = try { cm.getLinkProperties(net) } catch (_: Throwable) { null } ?: return ""
         val ifName = lp.interfaceName.orEmpty()
@@ -887,7 +896,7 @@ class WisteriaVpnService : VpnService() {
                 }
                 val hasNet = nets.isNotEmpty()
                 runCatching {
-                    setUnderlyingNetworks(if (hasNet) nets.toTypedArray() else null)
+                    updateUnderlyingNetworks(nets)
                 }
                 if (hasNet != lastNetAvailable) {
                     lastNetAvailable = hasNet
@@ -955,6 +964,7 @@ class WisteriaVpnService : VpnService() {
         }
         wisteriaNetCallback = null
         lastActiveNetHandle = null
+        lastUnderlyingHandles = null
         lastLinkSignature = null
         synchronized(netSwitchLock) {
             netSwitchFuture?.cancel(false)
