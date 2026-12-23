@@ -242,4 +242,44 @@ class SingboxLinksTest {
         assertFalse(SingboxLinks.handles("wisteria://abc"))
         assertTrue(SingboxLinks.handles("hy2://x"))
     }
+
+    @Test
+    fun buildConfigEnforcesIpv4OnlyDnsQuicAndIpv6FailFast() {
+        val c = cfg("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&sni=example.com")
+        assertEquals("ipv4_only", c.getJSONObject("dns").getString("strategy"))
+        val rules = c.getJSONObject("route").getJSONArray("rules")
+        var hasPort53Hijack = false
+        var hasQuicReject = false
+        var hasV6Reject = false
+        for (i in 0 until rules.length()) {
+            val r = rules.getJSONObject(i)
+            if (r.optInt("port", -1) == 53 && r.optString("action") == "hijack-dns") {
+                hasPort53Hijack = true
+            }
+            val net = r.optJSONArray("network")
+            val ports = r.optJSONArray("port")
+            if (r.optString("action") == "reject" &&
+                net != null && net.length() == 1 && net.optString(0) == "udp" &&
+                ports != null && ports.length() == 1 && ports.optInt(0) == 443
+            ) {
+                hasQuicReject = true
+            }
+            if (r.optInt("ip_version", 0) == 6 && r.optString("action") == "reject") {
+                hasV6Reject = true
+            }
+        }
+        assertTrue("missing port 53 hijack-dns fallback", hasPort53Hijack)
+        assertTrue("missing udp:443 reject rule", hasQuicReject)
+        assertTrue("missing ip_version=6 reject rule", hasV6Reject)
+    }
+
+    @Test
+    fun parseTunDnsStripsPortAndRejectsNonIpv4() {
+        assertEquals("8.8.8.8", SingboxLinks.parseTunDns(""))
+        assertEquals("1.1.1.1", SingboxLinks.parseTunDns("1.1.1.1:53"))
+        assertEquals("1.1.1.1", SingboxLinks.parseTunDns("udp://1.1.1.1:53"))
+        assertEquals("9.9.9.9", SingboxLinks.parseTunDns("tcp://9.9.9.9/dns-query"))
+        assertEquals("8.8.8.8", SingboxLinks.parseTunDns("https://dns.google/dns-query"))
+        assertEquals("8.8.8.8", SingboxLinks.parseTunDns("[2606:4700:4700::1111]:53"))
+    }
 }

@@ -54,6 +54,8 @@ class WisteriaVpnService : VpnService() {
         private const val NOTIF_ID = 1
         private const val TUN_ADDRESS = "10.8.0.2"
         private const val TUN_PREFIX = 24
+        private const val TUN_ADDRESS6 = "fdfe:dcba:9876::1"
+        private const val TUN_PREFIX6 = 126
         private const val TUN_MTU = 1400
         private const val DNS = "8.8.8.8"
 
@@ -76,6 +78,7 @@ class WisteriaVpnService : VpnService() {
                 for (n in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(n) ?: continue
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                     val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     val rank = when {
@@ -94,6 +97,24 @@ class WisteriaVpnService : VpnService() {
                     .thenBy { it.handle }
             )
             return list.map { it.net }
+        }
+
+        /**
+         * Selects the networks handed to VpnService.setUnderlyingNetworks:
+         * prefer validated networks when at least one exists so a captive or
+         * broken Wi-Fi does not taint the VPN while LTE is validated, falling
+         * back to all internet-capable physical networks when ISP filtering
+         * prevents OS validation probes.
+         */
+        fun underlyingCandidates(cm: ConnectivityManager, nets: List<Network>): List<Network> {
+            val validated = nets.filter { n ->
+                try {
+                    cm.getNetworkCapabilities(n)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            return if (validated.isNotEmpty()) validated else nets
         }
 
         /**
@@ -123,12 +144,14 @@ class WisteriaVpnService : VpnService() {
     private var wisteriaNetCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var lastActiveNetHandle: Long? = null
-    @Volatile
     private var lastUnderlyingHandles: List<Long>? = null
+    private val underlyingLock = Any()
     @Volatile
     private var lastLinkSignature: String? = null
     @Volatile
     private var lastNetAvailable: Boolean = true
+    @Volatile
+    private var wasOffline: Boolean = false
     @Volatile
     private var netSwitchFuture: ScheduledFuture<*>? = null
     private val netSwitchLock = Any()
@@ -291,10 +314,16 @@ class WisteriaVpnService : VpnService() {
                 }
                 val attempt = eng.optInt("attempt", 0)
                 val lastErr = eng.optString("last_err", "")
+                val since = eng.optLong("since", 0L)
                 val mapped = when (state) {
                     "connecting", "retrying", "no_network" -> "connecting"
                     "connected" -> "connected"
                     else -> "disconnected"
+                }
+                if (mapped == "connected") {
+                    sessionStartEpoch = if (since > 0L) since else (System.currentTimeMillis() / 1000)
+                } else {
+                    sessionStartEpoch = 0L
                 }
                 EngineHub.updateEngineState(mapped, attempt, lastErr)
                 if (!userStopped || mapped == "disconnected") {
@@ -313,7 +342,7 @@ class WisteriaVpnService : VpnService() {
                     reconnectQueued.set(false)
                     runCatching {
                         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                        val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
+                        val nets = cm?.let { underlyingCandidates(it, physicalNetworks(it)) } ?: emptyList()
                         updateUnderlyingNetworks(nets)
                     }
                     WisteriaBridgeHolder.instance?.onConnectedCheckIP()
@@ -421,24 +450,39 @@ class WisteriaVpnService : VpnService() {
             ACTION_DISCONNECT -> {
                 // Ensure FGS contract is satisfied synchronously if started via
                 // startForegroundService(), and bump cancelEpoch immediately
-                // before spawning teardown so an in-flight connect() sees it.
+                // before aborting any in-flight connect(). Final teardown and
+                // stopSelf(startId) are serialized on executor and guarded by
+                // disconnectEpoch so a fast Disconnect -> Connect cannot be
+                // killed by the previous disconnect.
                 tryStartForeground("disconnected")
                 userStopped = true
                 EngineHub.autoProfile = false
                 autoTriedIds.clear()
-                cancelEpoch.incrementAndGet()
+                val disconnectEpoch = cancelEpoch.incrementAndGet()
                 stopWatchdog()
-                Thread({
-                    teardown()
-                    stopSelf()
-                }, "wisteria-disconnect").start()
+                Thread(Runnable {
+                    if (cancelEpoch.get() != disconnectEpoch || !userStopped) return@Runnable
+                    runCatching { Mobile.stop() }
+                    if (cancelEpoch.get() != disconnectEpoch || !userStopped) return@Runnable
+                    runCatching { Mobile.boxStop() }
+                    try {
+                        executor.execute {
+                            if (cancelEpoch.get() != disconnectEpoch || !userStopped) return@execute
+                            teardown()
+                            if (cancelEpoch.get() == disconnectEpoch && userStopped) {
+                                stopSelf(startId)
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }, "wisteria-disconnect").apply { isDaemon = true }.start()
             }
             ACTION_RECONNECT -> {
-                val epoch = cancelEpoch.get()
+                val epoch = cancelEpoch.incrementAndGet()
                 tryStartForeground(currentStatusWord())
                 executor.execute {
-                    if (userStopped) {
-                        stopSelf()
+                    if (userStopped || cancelEpoch.get() != epoch) {
+                        if (userStopped) stopSelf(startId)
                         return@execute
                     }
                     teardown(pushState = true, keepForeground = true)
@@ -447,8 +491,14 @@ class WisteriaVpnService : VpnService() {
             }
             else -> {
                 val id = intent?.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-                val epoch = cancelEpoch.get()
+                val epoch = cancelEpoch.incrementAndGet()
                 val fgsRequired = intent != null
+                if (fgsRequired) {
+                    // Satisfy Android's 5 s startForegroundService() contract
+                    // synchronously before queuing onto executor, which may be
+                    // busy in a previous connect/teardown/RuRoutes parse.
+                    tryStartForeground(currentStatusWord())
+                }
                 executor.execute { connect(id, epoch, fgsRequired) }
             }
         }
@@ -467,18 +517,26 @@ class WisteriaVpnService : VpnService() {
 
     override fun onDestroy() {
         userStopped = true
+        cancelEpoch.incrementAndGet()
         stopWatchdog()
         synchronized(netSwitchLock) {
             netSwitchFuture?.cancel(false)
             netSwitchFuture = null
         }
+        unregisterWisteriaNetworkMonitor()
+        unregisterBoxNetworkMonitor()
         watchdogExec.shutdownNow()
-        teardown(pushState = false)
         executor.shutdownNow()
+        // Never block the main thread on engineLock (connect/boxStart may hold
+        // it briefly); finish engine stop and fd teardown off-thread.
+        Thread({
+            teardown(pushState = false)
+        }, "wisteria-destroy").apply { isDaemon = true }.start()
         super.onDestroy()
     }
 
     private fun connect(profileIdParam: String, myCancelEpoch: Long, fgsRequired: Boolean = true, keepAuto: Boolean = false) {
+        if (cancelEpoch.get() != myCancelEpoch) return
         val store = AndroidStore(this)
         val rawTarget = profileIdParam.ifEmpty {
             store.activeId().ifEmpty { EngineHub.profileId }
@@ -552,7 +610,7 @@ class WisteriaVpnService : VpnService() {
                 if (cancelEpoch.get() != myCancelEpoch) return
 
                 userStopped = false
-                sessionStartEpoch = System.currentTimeMillis() / 1000
+                sessionStartEpoch = 0L
                 reconnectStep = 0
                 reconnectQueued.set(false)
 
@@ -618,6 +676,7 @@ class WisteriaVpnService : VpnService() {
         fun buildBuilder(useExclusions: Boolean): Builder {
             val b = Builder()
                 .addAddress(TUN_ADDRESS, TUN_PREFIX)
+                .addAddress(TUN_ADDRESS6, TUN_PREFIX6)
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
                 .addDnsServer(tunDns())
@@ -683,8 +742,10 @@ class WisteriaVpnService : VpnService() {
             val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
             val hasNet = nets.isNotEmpty()
             lastNetAvailable = hasNet
-            if (nets.isNotEmpty()) {
-                runCatching { updateUnderlyingNetworks(nets, force = true) }
+            wasOffline = !hasNet
+            runCatching {
+                val underlying = cm?.let { underlyingCandidates(it, nets) } ?: emptyList()
+                updateUnderlyingNetworks(underlying, force = true)
             }
             Mobile.setNetworkAvailable(hasNet)
             Mobile.start(cfg.toString(), fd.fd.toLong(), callback)
@@ -784,14 +845,25 @@ class WisteriaVpnService : VpnService() {
     private fun nonVpnNetworkRequest(): NetworkRequest =
         NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
     private fun registerBoxNetworkMonitor() {
+        unregisterBoxNetworkMonitor()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
         fun reportDefault() {
-            val active = physicalNetwork(cm) ?: run {
+            if (userStopped || isTearingDown) return
+            val nets = try {
+                physicalNetworks(cm)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            runCatching {
+                updateUnderlyingNetworks(underlyingCandidates(cm, nets))
+            }
+            val active = nets.firstOrNull() ?: run {
                 Mobile.boxUpdateDefaultInterface("", -1, false, false)
                 return
             }
@@ -844,36 +916,70 @@ class WisteriaVpnService : VpnService() {
             }
         }
         boxNetCallback = null
+        synchronized(underlyingLock) {
+            lastUnderlyingHandles = null
+        }
     }
 
     private fun updateUnderlyingNetworks(nets: List<Network>, force: Boolean = false) {
         val handles = nets.map { it.networkHandle }
-        if (!force && handles == lastUnderlyingHandles) return
-        lastUnderlyingHandles = handles
-        setUnderlyingNetworks(if (nets.isNotEmpty()) nets.toTypedArray() else null)
+        synchronized(underlyingLock) {
+            if (!force && handles == lastUnderlyingHandles) return
+            lastUnderlyingHandles = handles
+            // Empty array explicitly tells Android the VPN currently has no
+            // backing network (passing null would mean "inherit system default").
+            setUnderlyingNetworks(nets.toTypedArray())
+        }
     }
 
+    /**
+     * Stable identity of the active physical network: transport type,
+     * interface name, IPv4 addresses and IPv4 default gateway. Intentionally
+     * excludes ephemeral IPv6 SLAAC/RA addresses, full route tables and DNS
+     * lists so routine LTE/Wi-Fi link-property ticks do not trigger full VPN
+     * teardowns and reconnect storms.
+     */
     private fun linkSignature(cm: ConnectivityManager, net: Network): String {
         val lp = try { cm.getLinkProperties(net) } catch (_: Throwable) { null } ?: return ""
+        val caps = try { cm.getNetworkCapabilities(net) } catch (_: Throwable) { null }
+        val transport = when {
+            caps == null -> "u"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "e"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "w"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "c"
+            else -> "o"
+        }
         val ifName = lp.interfaceName.orEmpty()
-        val addrs = lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
-        val routes = lp.routes.map { "${it.destination}->${it.gateway?.hostAddress.orEmpty()}" }.sorted().joinToString(",")
-        val dns = lp.dnsServers.mapNotNull { it.hostAddress }.sorted().joinToString(",")
-        return "$ifName|$addrs|$routes|$dns"
+        val ipv4Addrs = lp.linkAddresses
+            .mapNotNull { la ->
+                val a = la.address
+                if (a is java.net.Inet4Address && !a.isLoopbackAddress) "${a.hostAddress}/${la.prefixLength}" else null
+            }
+            .sorted()
+            .joinToString(",")
+        val ipv4DefaultGw = lp.routes
+            .filter { r ->
+                r.isDefaultRoute && (r.gateway is java.net.Inet4Address || r.destination?.address is java.net.Inet4Address)
+            }
+            .map { r -> r.gateway?.hostAddress.orEmpty() }
+            .sorted()
+            .joinToString(",")
+        return "$transport|$ifName|$ipv4Addrs|$ipv4DefaultGw"
     }
 
     /**
      * Physical-network watchdog for the native wisteria engine. Watches
      * availability, capability validation (captive-portal / Wi-Fi without
-     * internet while 4G LTE is up) and interface/IP changes:
+     * internet while 4G LTE is up) and interface/IPv4 changes:
      *  - updates VpnService.setUnderlyingNetworks so system/apps see the real
      *    backing network capabilities;
      *  - when all physical networks disappear, pauses Go's dial loop via
-     *    Mobile.setNetworkAvailable(false);
-     *  - when a better/different physical network or LinkProperties change
+     *    Mobile.setNetworkAvailable(false) and marks offline so recovery
+     *    re-establishes a dead session;
+     *  - when a better/different physical network or IPv4 link change
      *    appears while connecting, calls Mobile.kickRetry();
-     *  - when an already-connected session's underlying network or IP/route
-     *    switches, rebuilds the session after a 600 ms debounce.
+     *  - when an already-connected session's underlying network switches or
+     *    recovers from offline, rebuilds the session after a 600 ms debounce.
      */
     private fun registerWisteriaNetworkMonitor() {
         unregisterWisteriaNetworkMonitor()
@@ -881,6 +987,7 @@ class WisteriaVpnService : VpnService() {
         val initialNet = try { physicalNetwork(cm) } catch (_: Throwable) { null }
         lastActiveNetHandle = initialNet?.networkHandle
         lastLinkSignature = initialNet?.let { linkSignature(cm, it) }
+        wasOffline = initialNet == null
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = onNetworkChanged()
             override fun onLost(network: Network) = onNetworkChanged()
@@ -896,7 +1003,8 @@ class WisteriaVpnService : VpnService() {
                 }
                 val hasNet = nets.isNotEmpty()
                 runCatching {
-                    updateUnderlyingNetworks(nets)
+                    val underlying = if (hasNet) underlyingCandidates(cm, nets) else emptyList()
+                    updateUnderlyingNetworks(underlying)
                 }
                 if (hasNet != lastNetAvailable) {
                     lastNetAvailable = hasNet
@@ -905,10 +1013,22 @@ class WisteriaVpnService : VpnService() {
                     } catch (_: Throwable) {
                     }
                 }
-                val primary = nets.firstOrNull() ?: return
+                if (!hasNet) {
+                    wasOffline = true
+                    lastActiveNetHandle = null
+                    lastLinkSignature = null
+                    synchronized(netSwitchLock) {
+                        netSwitchFuture?.cancel(false)
+                        netSwitchFuture = null
+                    }
+                    return
+                }
+                val primary = nets.first()
                 val currentHandle = primary.networkHandle
                 val currentSig = linkSignature(cm, primary)
-                if (currentHandle == lastActiveNetHandle && currentSig == lastLinkSignature) return
+                val recoveredFromOffline = wasOffline
+                wasOffline = false
+                if (!recoveredFromOffline && currentHandle == lastActiveNetHandle && currentSig == lastLinkSignature) return
                 lastActiveNetHandle = currentHandle
                 lastLinkSignature = currentSig
 
@@ -964,8 +1084,11 @@ class WisteriaVpnService : VpnService() {
         }
         wisteriaNetCallback = null
         lastActiveNetHandle = null
-        lastUnderlyingHandles = null
+        synchronized(underlyingLock) {
+            lastUnderlyingHandles = null
+        }
         lastLinkSignature = null
+        wasOffline = false
         synchronized(netSwitchLock) {
             netSwitchFuture?.cancel(false)
             netSwitchFuture = null
@@ -1072,16 +1195,8 @@ class WisteriaVpnService : VpnService() {
         }
     }
 
-    private fun tunDns(): String {
-        val raw = AndroidStore(this).settings().optString("remote_dns", "").trim()
-        if (raw.isEmpty()) return DNS
-        val candidate = raw.substringAfter("://").substringBefore('/').trim()
-            .ifEmpty { raw }
-        if (candidate.isNotEmpty() &&
-            android.util.Patterns.IP_ADDRESS.matcher(candidate).matches()
-        ) return candidate
-        return DNS
-    }
+    private fun tunDns(): String =
+        SingboxLinks.parseTunDns(AndroidStore(this).settings().optString("remote_dns", ""), DNS)
 
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java) ?: return

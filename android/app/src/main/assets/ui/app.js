@@ -2032,7 +2032,7 @@ function renderState(st) {
   // The Android shim reads this to tell a real "connecting" from the 1.1 s
   // connected reveal lap (during which the button also carries .connecting
   // + disabled and must NOT become a clickable «Отмена» → Disconnect).
-  window.__wisteriaState = S.state.state;
+  window.__wisteriaState = () => S.state.state;
   window.__wisteriaCancel = () => {
     S.connectingAt = 0;
     S.busy = false;
@@ -2509,7 +2509,11 @@ async function maybeAutoConnect() {
     const id = (s && s.auto_connect) || "";
     if (!id) return;
     if (S.state.state === "connected" || S.state.state === "connecting") return;
-    if (!S.profiles.some((p) => p.id === id)) return;
+    if (id === "__auto__") {
+      if (S.profiles.length === 0) return;
+    } else if (!S.profiles.some((p) => p.id === id)) {
+      return;
+    }
     S.selected = id;
     S.busy = true;
     markConnecting(id);

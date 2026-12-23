@@ -630,6 +630,7 @@ func (s *Service) start(p Profile, isReconnect bool, attempt int) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, core, args...)
 	hideConsole(cmd)
+	configureCoreShutdown(cmd)
 	cmd.Dir = firstNonEmpty(workDir, s.dirs.Runtime)
 	if s.settings.MemLimitMB > 0 {
 		// Go's soft memory limit; keeps a misbehaving core from eating the host.
@@ -1368,6 +1369,7 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 	}
 	tcmd := exec.CommandContext(ctx, singbox, "--disable-color", "run", "-c", confFile)
 	hideConsole(tcmd)
+	configureCoreShutdown(tcmd)
 	// confFile is absolute, so the working directory is free to follow the
 	// DLL: Windows resolves wintun.dll against the process directory before
 	// PATH, and the install may have chosen bin/ or the data dir because the

@@ -1,13 +1,16 @@
 package core
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWisteriaTOMLJitterPowAndClientKnobs(t *testing.T) {
@@ -284,15 +287,39 @@ func TestSingBoxUnifiedTunConfig(t *testing.T) {
 	if m["dns"].(map[string]any)["strategy"] != "ipv4_only" {
 		t.Fatalf("dns.strategy = %v, want ipv4_only", m["dns"])
 	}
-	hasV6Reject := false
-	for _, r := range m["route"].(map[string]any)["rules"].([]any) {
+	remoteSrv := m["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if remoteSrv["type"] != "tcp" || remoteSrv["server"] != "8.8.8.8" {
+		t.Fatalf("unified tun default remote dns = %v, want tcp://8.8.8.8", remoteSrv)
+	}
+	rules := m["route"].(map[string]any)["rules"].([]any)
+	blockIdx, robloxIdx, quicIdx, v6Idx := -1, -1, -1, -1
+	for i, r := range rules {
 		rm := r.(map[string]any)
+		if ds, ok := rm["domain_suffix"].([]any); ok && len(ds) == 1 && ds[0] == "bad.example" && rm["action"] == "reject" {
+			blockIdx = i
+		}
+		if netw, ok := rm["network"].([]any); ok && len(netw) == 1 && netw[0] == "udp" {
+			if pr, ok := rm["port_range"].([]any); ok && len(pr) == 1 && pr[0] == "49152:65535" {
+				if cidr, ok := rm["ip_cidr"].([]any); ok && len(cidr) == 1 && cidr[0] == "128.116.0.0/16" && rm["outbound"] == "direct" {
+					robloxIdx = i
+				}
+			}
+			if ports, ok := rm["port"].([]any); ok && len(ports) == 1 && ports[0] == float64(443) && rm["action"] == "reject" {
+				quicIdx = i
+			}
+		}
 		if v, ok := rm["ip_version"].(float64); ok && v == 6 && rm["action"] == "reject" {
-			hasV6Reject = true
+			v6Idx = i
 		}
 	}
-	if !hasV6Reject {
-		t.Fatalf("unified tun missing ip_version=6 reject rule: %v", m["route"])
+	if blockIdx < 0 || robloxIdx < 0 || robloxIdx <= blockIdx {
+		t.Fatalf("unified tun Roblox UDMUX rule (%d) must follow user block (%d): %v", robloxIdx, blockIdx, rules)
+	}
+	if quicIdx < 0 {
+		t.Fatalf("unified tun missing udp:443 reject rule: %v", rules)
+	}
+	if v6Idx < 0 {
+		t.Fatalf("unified tun missing ip_version=6 reject rule: %v", rules)
 	}
 	if sb := FindCore("sing-box"); sb != "" {
 		cfgPath := filepath.Join(t.TempDir(), "unified.json")
@@ -415,5 +442,41 @@ func TestAppImageCoreUpgrade(t *testing.T) {
 		if got := preferNewerClient("local", "bundle", func(s string) string { return versions[s] }); got != tc.want {
 			t.Errorf("%+v: got %s", tc, got)
 		}
+	}
+}
+
+func TestConfigureCoreShutdownSendsSIGTERMOnUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM trap test is Unix-only")
+	}
+	marker := filepath.Join(t.TempDir(), "sigterm.marker")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	script := `trap 'echo term > "$1"; exit 0' TERM; echo ready; while true; do sleep 0.1; done`
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script, "sh", marker)
+	hideConsole(cmd)
+	configureCoreShutdown(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	if _, err := stdout.Read(buf); err != nil {
+		t.Fatalf("read ready: %v", err)
+	}
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("command did not exit promptly after SIGTERM")
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(data)) != "term" {
+		t.Fatalf("expected SIGTERM trap to write marker, got err=%v data=%q", err, string(data))
 	}
 }

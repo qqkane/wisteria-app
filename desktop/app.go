@@ -22,7 +22,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "3.0.8"
+const appVersion = "3.0.9"
 
 type App struct {
 	ctx      context.Context
@@ -617,11 +617,16 @@ func (a *App) SetProfilePreset(id, preset string) error {
 
 // reconnectRunning rebuilds the live session of id in the background: Start
 // replaces a running session safely, and a reconnect failure must not reject
-// the UI call that merely changed a setting.
+// the UI call that merely changed a setting. Preserves AutoProfile mode when
+// it was active instead of silently pinning a single profile.
 func (a *App) reconnectRunning(id string) {
+	target := id
+	if a.svc != nil && a.svc.Status().AutoProfile {
+		target = core.AutoProfileID
+	}
 	go func() {
 		a.logf("настройки изменены — переподключение")
-		if err := a.Connect(id); err != nil {
+		if err := a.Connect(target); err != nil {
 			a.logf("автопереподключение после смены настроек: %v", err)
 		}
 	}()

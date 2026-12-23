@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "3.0.8"
+TUI_VERSION = "3.0.9"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
@@ -1526,13 +1526,22 @@ def parse_dns_url(raw: str) -> tuple[str, str, int | None, str]:
         return "udp", "8.8.8.8", None, ""
     if addr.lower() == "local":
         return "local", "", None, ""
-    to_parse = addr if "://" in addr else f"udp://{addr}"
+    if "://" in addr:
+        to_parse = addr
+    else:
+        # Wrap bare IPv6 literals (e.g. 2001:4860:4860::8888) in brackets so
+        # urlparse does not misread the trailing hex group as a port number.
+        bare = f"[{addr}]" if addr.count(":") >= 2 and not addr.startswith("[") else addr
+        to_parse = f"udp://{bare}"
     parsed = urllib.parse.urlparse(to_parse)
     typ = (parsed.scheme or "udp").lower()
     if typ not in ("udp", "tcp", "tls", "https", "quic", "h3"):
         typ = "udp"
     host = parsed.hostname or ""
-    port = parsed.port if parsed.port and 1 <= parsed.port <= 65535 else None
+    try:
+        port = parsed.port if parsed.port and 1 <= parsed.port <= 65535 else None
+    except ValueError:
+        port = None
     path = parsed.path or ""
     if not host:
         host, _, port_s = addr.partition(":")
@@ -1725,10 +1734,6 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
         rules.append({"ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct"})
         if server_cidrs:
             rules.append({"ip_cidr": server_cidrs, "outbound": "direct"})
-        # Scope Roblox direct bypass strictly to Roblox UDMUX (128.116.0.0/16)
-        # so AWS EC2 RakNet servers (blocked direct with Error 277) and
-        # Discord Voice/WebRTC (UDP 50000-65535) stay inside the VPN tunnel.
-        rules.append({"network": ["udp"], "ip_cidr": ["128.116.0.0/16"], "port_range": ["49152:65535"], "outbound": "direct"})
     if settings.get("bypass_lan"):
         rules.append({"ip_is_private": True, "outbound": "direct"})
     if direct_d:
@@ -1749,6 +1754,9 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
     if block_c:
         rules.append(block_rule({"ip_cidr": _cidr_list(block_c)}))
     if unified_tun:
+        # Scope Roblox direct bypass strictly to Roblox UDMUX (128.116.0.0/16)
+        # placed after user block rules (parity with tun_config and Desktop).
+        rules.append({"network": ["udp"], "ip_cidr": ["128.116.0.0/16"], "port_range": ["49152:65535"], "outbound": "direct"})
         rules.append(block_rule({"network": ["udp"], "port": [443]}))
         rules.append(block_rule({"ip_version": 6}))
     if (has_block or unified_tun) and not modern:
@@ -1941,20 +1949,110 @@ def listener_pid(port: int) -> int | None:
     return int(match.group(1)) if match else None
 
 
+_VER_RE = re.compile(r"v?(\d+(?:\.\d+)+)(?:-([0-9A-Za-z.-]+))?")
+
+
+def _parse_version_key(raw: str) -> tuple[tuple[int, ...], int, tuple[str, ...]] | None:
+    m = _VER_RE.search(raw or "")
+    if not m:
+        return None
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    pre = tuple(m.group(2).split(".")) if m.group(2) else ()
+    # Stable release (1) sorts higher than prerelease (0) with same core version.
+    return (nums, 1 if not pre else 0, pre)
+
+
+def _compare_versions(a: str, b: str) -> int:
+    ka, kb = _parse_version_key(a), _parse_version_key(b)
+    if ka is None or kb is None:
+        return 0
+    if ka < kb:
+        return -1
+    if ka > kb:
+        return 1
+    return 0
+
+
+def _probe_core_version(path: Path) -> str:
+    try:
+        out = subprocess.run([str(path), "version"], capture_output=True, text=True, timeout=3)
+        text = (out.stdout or "") + "\n" + (out.stderr or "")
+        m = _VER_RE.search(text)
+        return m.group(0).lstrip("vV") if m else ""
+    except Exception:
+        return ""
+
+
+def _sync_newer_appimage_core(local: Path, bundled: Path,
+                              version_fn=_probe_core_version) -> Path:
+    """When an AppImage carries a newer wisteria-client than BIN_DIR, sync it
+    atomically into BIN_DIR so closing the AppImage never unmounts the running
+    core binary underneath TUI."""
+    local_ok = local.is_file() and os.access(local, os.X_OK)
+    bundled_ok = bundled.is_file() and os.access(bundled, os.X_OK)
+    if not bundled_ok:
+        return local
+    if local_ok:
+        va, vb = version_fn(local), version_fn(bundled)
+        if not (va and vb and _compare_versions(vb, va) > 0):
+            return local
+    try:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(local.parent), prefix=".wisteria-core-")
+        try:
+            with os.fdopen(fd, "wb") as dst, open(bundled, "rb") as src:
+                shutil.copyfileobj(src, dst)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, local)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return local
+    except OSError:
+        return bundled
+
+
 def find_core(name: str, settings: dict) -> Path | None:
     key = {"wisteria-client": "wisteria_core", "sing-box": "singbox_core"}.get(name)
-    cand: list[Path] = []
     if key:
         explicit = str(settings.get(key) or "").strip()
         if explicit:
-            cand.append(Path(explicit))
-    cand.append(BIN_DIR / name)
+            p = Path(explicit)
+            if p.is_file() and os.access(p, os.X_OK):
+                return p
+    local = BIN_DIR / name
     if name == CORE_WISTERIA:
-        cand.extend(sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/bin/wisteria-client")))
-        cand.extend(sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/wisteria-client")))
-    for path in cand:
-        if path.is_file() and os.access(path, os.X_OK):
-            return path
+        mounts = (
+            sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/bin/wisteria-client"))
+            + sorted(Path("/tmp").glob(".mount_Wister*/usr/bin/wisteria-client"))
+        )
+        best_bundled: Path | None = None
+        best_ver = ""
+        for m in mounts:
+            if not (m.is_file() and os.access(m, os.X_OK)):
+                continue
+            if best_bundled is None:
+                best_bundled = m
+                best_ver = _probe_core_version(m)
+            else:
+                mv = _probe_core_version(m)
+                if mv and (not best_ver or _compare_versions(mv, best_ver) > 0):
+                    best_bundled = m
+                    best_ver = mv
+        if best_bundled is not None:
+            synced = _sync_newer_appimage_core(local, best_bundled)
+            if synced.is_file() and os.access(synced, os.X_OK):
+                return synced
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    which = shutil.which(name)
+    if which:
+        p = Path(which)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
     return None
 
 
@@ -2070,13 +2168,21 @@ def _resolvectl_has_default_route(out: str) -> bool:
     return False
 
 
+def _resolv_conf_uses_resolved_stub(content: str) -> bool:
+    for line in (content or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver" and fields[1] == "127.0.0.53":
+            return True
+    return False
+
+
 def tun_dns_leak_warning(iface: str = TUN_IFACE) -> str | None:
     """Warn if systemd-resolved stub is active and TUN has no DNS route."""
     try:
         resolv = Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    if "127.0.0.53" not in resolv:
+    if not _resolv_conf_uses_resolved_stub(resolv):
         return None
     if not tun_interface_up():
         return None
@@ -2371,12 +2477,12 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
     except OSError:
         pass
 
-    # The shell is a watchdog: sing-box dies with the main core, even when
-    # the TUI itself exits after `--connect` (the helper must not outlive
-    # its upstream and black-hole the machine).
+    # The shell is a bidirectional watchdog: sing-box dies with the main core,
+    # and if sing-box dies first it stops the main core too so traffic never
+    # leaks silently outside the VPN while UI still shows CONNECTED.
     script = ('"$WST_TUN_BIN" --disable-color run -c "$WST_TUN_CFG" >>"$WST_TUN_LOG" 2>&1 & h=$!; '
               'while kill -0 "$WST_CORE_PID" 2>/dev/null; do '
-              'kill -0 "$h" 2>/dev/null || { wait "$h" 2>/dev/null; exit 1; }; '
+              'kill -0 "$h" 2>/dev/null || { kill "$WST_CORE_PID" 2>/dev/null; wait "$h" 2>/dev/null; exit 1; }; '
               'sleep 0.5; done; '
               'kill "$h" 2>/dev/null; wait "$h" 2>/dev/null')
     env = os.environ.copy()

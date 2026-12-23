@@ -106,6 +106,13 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
         self.assertEqual(srv["detour"], "proxy")
         self.assertEqual(srv["domain_resolver"], "local")
 
+        # Bare IPv6 DNS literals must not raise ValueError in urlparse.
+        self.assertEqual(wmod.parse_dns_url("2001:4860:4860::8888"), ("udp", "2001:4860:4860::8888", None, ""))
+        self.assertEqual(wmod.parse_dns_url("[2001:4860:4860::8888]:53"), ("udp", "2001:4860:4860::8888", 53, ""))
+        v6_srv = wmod._build_dns_server("remote", "2001:4860:4860::8888", detour="proxy", new_format=True)
+        self.assertEqual(v6_srv["server"], "2001:4860:4860::8888")
+        self.assertNotIn("domain_resolver", v6_srv)
+
     def test_getcap_effective_requires_e_bit(self):
         self.assertTrue(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin=ep\n"))
         self.assertTrue(wmod._getcap_has_effective_net_admin("/bin/sing-box cap_net_admin+ep\n"))
@@ -198,7 +205,20 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
         self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
         self.assertEqual(cfg["dns"]["servers"][0]["type"], "tcp")
         self.assertEqual(cfg["dns"]["servers"][0]["server"], "8.8.8.8")
-        self.assertIn({"ip_version": 6, "action": "reject"}, cfg["route"]["rules"])
+        rules = cfg["route"]["rules"]
+        block_idx = next(i for i, r in enumerate(rules) if r.get("domain_suffix") == ["bad.example"])
+        roblox_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("ip_cidr") == ["128.116.0.0/16"] and r.get("port_range") == ["49152:65535"]
+        )
+        quic_idx = next(
+            i for i, r in enumerate(rules)
+            if r.get("network") == ["udp"] and r.get("port") == [443] and r.get("action") == "reject"
+        )
+        v6_idx = next(i for i, r in enumerate(rules) if r == {"ip_version": 6, "action": "reject"})
+        self.assertLess(block_idx, roblox_idx)
+        self.assertLess(roblox_idx, quic_idx)
+        self.assertLess(quic_idx, v6_idx)
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
             json.dump(cfg, tf)
             tmp_path = tf.name
@@ -343,6 +363,40 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
                 wmod.PROFILES = old_profiles
         self.assertTrue(wmod._resolvectl_has_default_route("  Default Route: yes\n"))
         self.assertFalse(wmod._resolvectl_has_default_route("  Default Route: no\n"))
+        self.assertFalse(wmod._resolv_conf_uses_resolved_stub("# nameserver 127.0.0.53\nnameserver 1.1.1.1\n"))
+        self.assertTrue(wmod._resolv_conf_uses_resolved_stub("# comment\nnameserver 127.0.0.53\n"))
+
+    def test_sync_newer_appimage_core(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            local = base / "bin" / "wisteria-client"
+            local.parent.mkdir(parents=True)
+            bundled = base / "mount" / "wisteria-client"
+            bundled.parent.mkdir(parents=True)
+            local.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+            bundled.write_text("#!/bin/sh\necho new\n", encoding="utf-8")
+            local.chmod(0o755)
+            bundled.chmod(0o755)
+
+            # Newer AppImage binary syncs into BIN_DIR and survives mount removal.
+            chosen = wmod._sync_newer_appimage_core(
+                local, bundled,
+                version_fn=lambda p: "3.0.1" if p == local else "3.0.6",
+            )
+            self.assertEqual(chosen, local)
+            self.assertIn("echo new", local.read_text(encoding="utf-8"))
+            bundled.unlink()
+            self.assertTrue(local.is_file() and os.access(local, os.X_OK))
+
+            # Older AppImage binary must not overwrite a newer local binary.
+            bundled.write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+            bundled.chmod(0o755)
+            chosen2 = wmod._sync_newer_appimage_core(
+                local, bundled,
+                version_fn=lambda p: "3.0.8" if p == local else "3.0.6",
+            )
+            self.assertEqual(chosen2, local)
+            self.assertIn("echo new", local.read_text(encoding="utf-8"))
 
 
 class _FakeScr:
@@ -415,7 +469,7 @@ class TestWisteriaTUINavigation(unittest.TestCase):
         return app, scr
 
     def test_version_is_3_0_0(self):
-        self.assertEqual(wmod.TUI_VERSION, "3.0.8")
+        self.assertEqual(wmod.TUI_VERSION, "3.0.9")
 
     def test_tab_and_shift_tab_3_zone_cycling(self):
         app, scr = self._make_app(36, 130)

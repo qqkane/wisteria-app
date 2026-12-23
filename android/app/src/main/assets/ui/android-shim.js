@@ -252,7 +252,9 @@
   // The deliberate 1.1 s connected reveal lap also sets disabled+connecting
   // while the engine is ALREADY connected — tapping that must never
   // Disconnect, so the SPA state is the final word when it is available.
-  const spaState = () => (typeof window.__wisteriaState === "function" ? window.__wisteriaState() : "");
+  const spaState = () => (typeof window.__wisteriaState === "function"
+    ? window.__wisteriaState()
+    : (typeof window.__wisteriaState === "string" ? window.__wisteriaState : ""));
   const isConnectingBtn = (btn) =>
     !!btn && btn.disabled && !btn.classList.contains("connected") &&
     (spaState() === "" || spaState() === "connecting");

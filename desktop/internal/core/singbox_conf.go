@@ -122,6 +122,13 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		rules = append(rules, blockRule(map[string]any{"ip_cidr": normalizeIPCIDRs(o.BlockCIDRs)}))
 	}
 	if o.TunEnabled {
+		// Scope Roblox UDMUX bypass to 128.116.0.0/16 UDP 49152-65535 and
+		// reject QUIC (UDP/443) + remaining IPv6 before final: proxy for full
+		// parity with TunConfig and TUI.
+		rules = append(rules, map[string]any{
+			"network": []string{"udp"}, "ip_cidr": []string{"128.116.0.0/16"}, "port_range": []string{"49152:65535"}, "outbound": "direct",
+		})
+		rules = append(rules, blockRule(map[string]any{"network": []string{"udp"}, "port": []int{443}}))
 		rules = append(rules, blockRule(map[string]any{"ip_version": 6}))
 	}
 	if len(rules) > 0 {
@@ -142,7 +149,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		// and a domain-based proxy server needs a resolver to dial at all.
 		servers := []any{}
 		if o.TunEnabled {
-			remoteDNS := firstNonEmpty(o.RemoteDNS, "udp://8.8.8.8")
+			remoteDNS := firstNonEmpty(o.RemoteDNS, "tcp://8.8.8.8")
 			remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
 			servers = append(servers, remote, map[string]any{"type": "local", "tag": "local"})
 			route["default_domain_resolver"] = "local"
@@ -159,7 +166,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 			cfg["dns"] = map[string]any{"servers": servers}
 		}
 	} else if o.TunEnabled {
-		remoteDNS := firstNonEmpty(o.RemoteDNS, "udp://8.8.8.8")
+		remoteDNS := firstNonEmpty(o.RemoteDNS, "tcp://8.8.8.8")
 		cfg["dns"] = map[string]any{
 			"servers":  []any{map[string]any{"tag": "remote", "address": remoteDNS, "detour": "proxy"}},
 			"strategy": "ipv4_only",

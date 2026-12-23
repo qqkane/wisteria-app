@@ -300,6 +300,7 @@ object SingboxLinks {
         val rules = JSONArray()
             .put(JSONObject().put("action", "sniff"))
             .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+            .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
         if (hasBlock) {
             rules.put(JSONObject().put("outbound", "block").apply {
                 if (blockDomains.length() > 0) put("domain_suffix", blockDomains)
@@ -321,6 +322,20 @@ object SingboxLinks {
                     .put("outbound", "direct"),
             )
         }
+        // Reject QUIC (UDP/443) and remaining IPv6 before final: proxy so apps
+        // fall back immediately to HTTP/2 over IPv4 TCP instead of stalling on
+        // QUIC or IPv6-blackholed exits (parity with Desktop/TUI/Wisteria TUN).
+        rules.put(
+            JSONObject()
+                .put("network", JSONArray().put("udp"))
+                .put("port", JSONArray().put(443))
+                .put("action", "reject"),
+        )
+        rules.put(
+            JSONObject()
+                .put("ip_version", 6)
+                .put("action", "reject"),
+        )
 
         // The proxy outbound resolves the SERVER's own domain through
         // dns-direct. With a single resolver tagged dns-remote (which itself
@@ -353,7 +368,7 @@ object SingboxLinks {
                 JSONObject()
                     .put("servers", dnsServers(s))
                     .put("final", DNS_REMOTE_TAG)
-                    .put("strategy", "prefer_ipv4")
+                    .put("strategy", "ipv4_only")
                     .put("independent_cache", true),
             )
             .put(
@@ -504,6 +519,24 @@ object SingboxLinks {
         if (bits.isEmpty() || bits.length > 3 || !bits.all { it in '0'..'9' }) return false
         val n = bits.toIntOrNull() ?: return false
         return n in 0..(if (v4) 32 else 128)
+    }
+
+    internal fun parseTunDns(raw: String, fallback: String = "8.8.8.8"): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return fallback
+        val noScheme = trimmed.substringAfter("://").substringBefore('/').trim()
+        if (noScheme.isEmpty()) return fallback
+        // Wisteria TUN relays IPv4 only and rejects IPv6 via icmpv6NoRoute,
+        // so an IPv6 DNS server would blackhole all lookups. Strip an
+        // optional :port (e.g. "1.1.1.1:53") and accept plain IPv4 only.
+        val host = if (noScheme.startsWith("[")) {
+            noScheme.substringAfter("[").substringBefore("]")
+        } else if (noScheme.count { it == ':' } == 1) {
+            noScheme.substringBefore(':')
+        } else {
+            noScheme
+        }
+        return if (isIPv4(host)) host else fallback
     }
 
     internal fun isIPv4(s: String): Boolean {

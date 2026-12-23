@@ -45,6 +45,7 @@ class WisteriaBridge(activity: MainActivity) {
         }
         private const val MAX_SUB_BYTES = 4 shl 20
         private const val APPS_TTL_MS = 60_000L
+        private const val EXT_IP_FAIL_COOLDOWN_MS = 10_000L
         private const val RELEASES_URL = "https://github.com/qqkane/wisteria-app/releases"
 
         fun staticStatusJson(
@@ -625,10 +626,19 @@ class WisteriaBridge(activity: MainActivity) {
             if (servers.length() == 0) continue
             val (host, port) = splitEndpoint(servers.getJSONObject(0).optString("endpoint")) ?: continue
             val ep = "$host:$port"
+            val rawKey = entry.optString("key").trim()
             if (keptActiveEndpoint != null && keptActiveEndpoint == ep) {
                 store.profile(activeId)?.let { activeProf ->
                     activeProf.put("name", entry.optString("name").ifEmpty { host })
                     activeProf.put("servers", servers)
+                    if (rawKey.isNotEmpty() && rawKey != activeProf.optString("client_priv")) {
+                        val rotatedPub = try { Mobile.myPublicKey(rawKey) } catch (_: Throwable) { "" }
+                        if (rotatedPub.isNotEmpty()) {
+                            activeProf.put("client_priv", rawKey)
+                            activeProf.put("client_pub", rotatedPub)
+                            activeProf.put("invite", false)
+                        }
+                    }
                     val fields = extractWisteriaFields(entry, presetByEndpoint[ep])
                     if (fields.length() > 0) activeProf.put("fields", fields)
                     else activeProf.remove("fields")
@@ -640,17 +650,22 @@ class WisteriaBridge(activity: MainActivity) {
                 }
                 continue
             }
-            val rawKey = entry.optString("key").trim()
             val savedPriv = keyByEndpoint[ep].orEmpty()
             val isInvite = rawKey.isEmpty()
             val clientPriv: String
             val clientPub: String
-            if (savedPriv.isNotEmpty()) {
+            if (!isInvite) {
+                val subPub = try { Mobile.myPublicKey(rawKey) } catch (_: Throwable) { "" }
+                if (subPub.isNotEmpty() || savedPriv.isEmpty()) {
+                    clientPriv = rawKey
+                    clientPub = subPub
+                } else {
+                    clientPriv = savedPriv
+                    clientPub = try { Mobile.myPublicKey(savedPriv) } catch (_: Throwable) { "" }
+                }
+            } else if (savedPriv.isNotEmpty()) {
                 clientPriv = savedPriv
                 clientPub = try { Mobile.myPublicKey(savedPriv) } catch (_: Throwable) { "" }
-            } else if (!isInvite) {
-                clientPriv = rawKey
-                clientPub = try { Mobile.myPublicKey(rawKey) } catch (_: Throwable) { "" }
             } else {
                 val kp = JSONObject(Mobile.generateKeypair())
                 clientPriv = kp.optString("priv")
@@ -678,7 +693,18 @@ class WisteriaBridge(activity: MainActivity) {
         for (p in sbProfiles) {
             p.put("sub_id", sub.optString("id")).put("latency_ms", 0)
             val ep = p.optString("host") + ":" + p.optInt("port")
-            if (keptActiveBoxKey != null && keptActiveBoxKey == p.optString("type") + "|" + ep) continue
+            if (keptActiveBoxKey != null && keptActiveBoxKey == p.optString("type") + "|" + ep) {
+                store.profile(activeId)?.let { activeProf ->
+                    activeProf.put("name", p.optString("name").ifEmpty { activeProf.optString("name") })
+                    activeProf.put("host", p.optString("host"))
+                    activeProf.put("port", p.optInt("port"))
+                    activeProf.put("raw", p.optString("raw"))
+                    if (p.has("_plugin")) activeProf.put("_plugin", p.optString("_plugin"))
+                    else activeProf.remove("_plugin")
+                    store.updateProfile(activeProf)
+                }
+                continue
+            }
             store.addProfile(p)?.let { count++ }
         }
         sub.put("count", count).put("updated_at", AndroidStore.nowIso()).put("error", "")
@@ -732,8 +758,11 @@ class WisteriaBridge(activity: MainActivity) {
     // ---- external IP / diag ----
 
     private val extIpChecking = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val extIpNextAllowedMs = java.util.concurrent.atomic.AtomicLong(0L)
 
-    private fun requestExtIP(retryOnFail: Boolean = true) {
+    private fun requestExtIP(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now < extIpNextAllowedMs.get()) return
         if (!extIpChecking.compareAndSet(false, true)) return
         ioPool.execute {
             try {
@@ -753,24 +782,17 @@ class WisteriaBridge(activity: MainActivity) {
                     }
                 }
                 if (ip.isNotEmpty()) {
+                    extIpNextAllowedMs.set(0L)
                     EngineHub.pushEvent("extip", JSONObject().put("ip", ip))
                 } else {
-                    // Right after connect the tunnel queue can briefly settle;
-                    // retry once in 10 s instead of leaving "IP: -" forever.
+                    // Rate-limit follow-up probes from the UI's 3 s poll to
+                    // at most once per cooldown instead of spawning retry
+                    // threads on every failure.
+                    extIpNextAllowedMs.set(System.currentTimeMillis() + EXT_IP_FAIL_COOLDOWN_MS)
                     EngineHub.pushEvent("extip", JSONObject().put("error", lastError?.message ?: "пустой ответ"))
-                    if (retryOnFail) {
-                        Thread({
-                            try {
-                                Thread.sleep(10_000L)
-                                if (JSONObject(Mobile.status()).optString("state") == "connected") {
-                                    requestExtIP(retryOnFail = false)
-                                }
-                            } catch (_: Throwable) {
-                            }
-                        }, "wisteria-extip-retry").apply { isDaemon = true }.start()
-                    }
                 }
             } catch (e: Exception) {
+                extIpNextAllowedMs.set(System.currentTimeMillis() + EXT_IP_FAIL_COOLDOWN_MS)
                 EngineHub.pushEvent("extip", JSONObject().put("error", e.message ?: ""))
             } finally {
                 extIpChecking.set(false)
@@ -789,7 +811,7 @@ class WisteriaBridge(activity: MainActivity) {
             )
             return ""
         }
-        requestExtIP()
+        requestExtIP(force = false)
         return ""
     }
 
@@ -797,7 +819,8 @@ class WisteriaBridge(activity: MainActivity) {
         val s = store.settings()
         if (!s.optBoolean("check_ext_ip", true)) return
         if (s.optString("split_mode") == "only") return
-        requestExtIP()
+        extIpNextAllowedMs.set(0L)
+        requestExtIP(force = true)
     }
 
     private fun diagJson(): JSONObject {
@@ -849,6 +872,7 @@ class WisteriaBridge(activity: MainActivity) {
     }
 
     // ---- live traffic ----
+    private val trafficLock = Any()
     private var trafficSessionKey = ""
     private var trafficBaseRx = -1L
     private var trafficBaseTx = -1L
@@ -892,12 +916,14 @@ class WisteriaBridge(activity: MainActivity) {
         val running = isRunning(st)
         val out = JSONObject()
         if (!running) {
-            trafficSessionKey = ""
-            trafficBaseRx = -1L
-            trafficBaseTx = -1L
-            trafficLastRx = -1L
-            trafficLastTx = -1L
-            trafficLastAt = 0L
+            synchronized(trafficLock) {
+                trafficSessionKey = ""
+                trafficBaseRx = -1L
+                trafficBaseTx = -1L
+                trafficLastRx = -1L
+                trafficLastTx = -1L
+                trafficLastAt = 0L
+            }
             return out.put("ok", false)
                 .put("rx_speed", 0).put("tx_speed", 0)
                 .put("rx_total", 0).put("tx_total", 0)
@@ -905,29 +931,37 @@ class WisteriaBridge(activity: MainActivity) {
         val key = EngineHub.profileId + "@" + st.optString("started_at", st.optString("since", ""))
         val rx = rxBytes()
         val tx = txBytes()
-        if (key != trafficSessionKey) {
-            trafficSessionKey = key
-            trafficBaseRx = rx
-            trafficBaseTx = tx
+        val down: Long
+        val up: Long
+        val rxTotal: Long
+        val txTotal: Long
+        synchronized(trafficLock) {
+            if (key != trafficSessionKey) {
+                trafficSessionKey = key
+                trafficBaseRx = rx
+                trafficBaseTx = tx
+                trafficLastRx = rx
+                trafficLastTx = tx
+                trafficLastAt = now
+            }
+            val dt = if (trafficLastAt > 0) now - trafficLastAt else 0
+            down = if (rx >= 0 && trafficLastRx >= 0 && dt > 0) {
+                ((rx - trafficLastRx).coerceAtLeast(0) * 1000 / dt)
+            } else 0
+            up = if (tx >= 0 && trafficLastTx >= 0 && dt > 0) {
+                ((tx - trafficLastTx).coerceAtLeast(0) * 1000 / dt)
+            } else 0
             trafficLastRx = rx
             trafficLastTx = tx
             trafficLastAt = now
+            rxTotal = if (rx >= 0 && trafficBaseRx >= 0) (rx - trafficBaseRx).coerceAtLeast(0) else 0
+            txTotal = if (tx >= 0 && trafficBaseTx >= 0) (tx - trafficBaseTx).coerceAtLeast(0) else 0
         }
-        val dt = if (trafficLastAt > 0) now - trafficLastAt else 0
-        val down = if (rx >= 0 && trafficLastRx >= 0 && dt > 0) {
-            ((rx - trafficLastRx).coerceAtLeast(0) * 1000 / dt)
-        } else 0
-        val up = if (tx >= 0 && trafficLastTx >= 0 && dt > 0) {
-            ((tx - trafficLastTx).coerceAtLeast(0) * 1000 / dt)
-        } else 0
-        trafficLastRx = rx
-        trafficLastTx = tx
-        trafficLastAt = now
         return out.put("ok", rx >= 0)
             .put("rx_speed", down)
             .put("tx_speed", up)
-            .put("rx_total", if (rx >= 0 && trafficBaseRx >= 0) (rx - trafficBaseRx).coerceAtLeast(0) else 0)
-            .put("tx_total", if (tx >= 0 && trafficBaseTx >= 0) (tx - trafficBaseTx).coerceAtLeast(0) else 0)
+            .put("rx_total", rxTotal)
+            .put("tx_total", txTotal)
     }
 
     private fun testTunnel(): JSONObject {
@@ -1311,13 +1345,19 @@ class WisteriaBridge(activity: MainActivity) {
             old.optBoolean("no_bypass_ru", false) != next.optBoolean("no_bypass_ru", false) ||
                 old.optString("wisteria_direct_cidrs") != next.optString("wisteria_direct_cidrs")
         val presetChanged = effPreset(old) != effPreset(next)
+        val wisteriaChanged = EngineHub.profileType == "wisteria" && (
+            old.optBoolean("quiet_health", false) != next.optBoolean("quiet_health", false) ||
+                old.optBoolean("intls_shaping", true) != next.optBoolean("intls_shaping", true) ||
+                old.optString("tls_fingerprint").trim() != next.optString("tls_fingerprint").trim() ||
+                old.optString("remote_dns").trim() != next.optString("remote_dns").trim()
+            )
         val boxSettings = listOf(
             "bypass_lan", "route_direct", "route_block", "remote_dns",
             "log_level", "tun_stack", "tun_strict_route",
         )
         val boxChanged = EngineHub.profileType != "wisteria" && EngineHub.profileType.isNotEmpty() &&
             boxSettings.any { old.optString(it) != next.optString(it) }
-        if (splitChanged || routesChanged || presetChanged || boxChanged) {
+        if (splitChanged || routesChanged || presetChanged || wisteriaChanged || boxChanged) {
             EngineHub.appLog("настройки маршрутизации изменены — переподключение")
             reconnectService()
         }

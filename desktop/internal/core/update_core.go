@@ -196,17 +196,11 @@ func CoreUpdateCheck(name, explicitPath string) (UpdateInfo, error) {
 func coreLookupName(name string) string { return coreBinary(name) }
 
 // corePathFor resolves the binary whose version Check reports: the explicit
-// path if set, else the app's own bin/ copy, else whatever FindCore finds.
+// path if set, else the same resolution FindCore uses (including preferring a
+// newer AppImage-bundled wisteria-client over a stale copy in BinDir).
 func corePathFor(name, explicitPath string) string {
 	if explicitPath != "" {
 		return explicitPath
-	}
-	exe := coreBinary(name) + exeSuffix
-	if bin := BinDir(); bin != "" {
-		p := filepath.Join(bin, exe)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
-		}
 	}
 	// FindCore appends exeSuffix itself; passing "sing-box.exe" made it
 	// look for "sing-box.exe.exe" on Windows and report the installed core
