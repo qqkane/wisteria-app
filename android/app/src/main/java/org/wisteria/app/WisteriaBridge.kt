@@ -1349,13 +1349,17 @@ class WisteriaBridge(activity: MainActivity) {
             old.optBoolean("quiet_health", false) != next.optBoolean("quiet_health", false) ||
                 old.optBoolean("intls_shaping", true) != next.optBoolean("intls_shaping", true) ||
                 old.optString("tls_fingerprint").trim() != next.optString("tls_fingerprint").trim() ||
-                old.optString("remote_dns").trim() != next.optString("remote_dns").trim()
+                old.optString("remote_dns").trim() != next.optString("remote_dns").trim() ||
+                old.optBoolean("wisteria_l3_tun", false) != next.optBoolean("wisteria_l3_tun", false)
             )
         val boxSettings = listOf(
             "bypass_lan", "route_direct", "route_block", "remote_dns",
             "log_level", "tun_stack", "tun_strict_route",
         )
-        val boxChanged = EngineHub.profileType != "wisteria" && EngineHub.profileType.isNotEmpty() &&
+        val usesBoxPipeline = EngineHub.profileType.isNotEmpty() && (
+            EngineHub.profileType != "wisteria" || !old.optBoolean("wisteria_l3_tun", false)
+            )
+        val boxChanged = usesBoxPipeline &&
             boxSettings.any { old.optString(it) != next.optString(it) }
         if (splitChanged || routesChanged || presetChanged || wisteriaChanged || boxChanged) {
             EngineHub.appLog("настройки маршрутизации изменены — переподключение")

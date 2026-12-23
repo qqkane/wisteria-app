@@ -161,6 +161,7 @@ class WisteriaVpnService : VpnService() {
 
     private val executor = Executors.newSingleThreadExecutor()
     private var engineIsBox = false
+    private var engineIsL4 = false
 
     private val engineLock = Any()
     private var starting = false
@@ -190,7 +191,7 @@ class WisteriaVpnService : VpnService() {
             try {
                 if (!userStopped) {
                     val st = JSONObject(Mobile.status()).optString("state")
-                    val running = synchronized(stateLock) { tun != null || engineIsBox }
+                    val running = synchronized(stateLock) { tun != null || boxTun != null || engineIsBox || engineIsL4 }
                     if (running && (st == "disconnected" || st == "idle")) {
                         EngineHub.appLog("watchdog: движок упал (state=$st) — автопереподключение")
                         scheduleReconnect()
@@ -390,39 +391,94 @@ class WisteriaVpnService : VpnService() {
         override fun onOpenTun(optionsJson: String?): Int {
             try {
                 val opts = try { JSONObject(optionsJson ?: "{}") } catch (_: Exception) { JSONObject() }
+                val isWisteriaL4 = EngineHub.profileType == "wisteria"
+                val exclusions: List<android.net.IpPrefix> = if (isWisteriaL4) {
+                    val settings = AndroidStore(this@WisteriaVpnService).settings()
+                    val bypassRU = !settings.optBoolean("no_bypass_ru", false)
+                    val customCidrs = settings.optString("wisteria_direct_cidrs")
+                    val canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    if (canExclude) {
+                        val out = ArrayList<android.net.IpPrefix>(8000)
+                        if (bypassRU) out.addAll(RuRoutes.ipv4(this@WisteriaVpnService))
+                        out.addAll(RuRoutes.parseList(customCidrs))
+                        out
+                    } else {
+                        if (bypassRU || customCidrs.isNotBlank()) {
+                            EngineHub.appLog(
+                                "маршрутизация: обход по подсетям требует Android 13+ " +
+                                    "(на этом устройстве весь трафик идёт в туннель)"
+                            )
+                        }
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
                 synchronized(stateLock) {
                     if (isTearingDown || userStopped) return -1
-                    val builder = Builder()
-                        .setSession(EngineHub.profileName.ifEmpty { "Wisteria" })
-                        .setMtu(opts.optInt("mtu", TUN_MTU))
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
-                    for (key in listOf("inet4", "inet6")) {
-                        val arr = opts.optJSONArray(key) ?: continue
-                        for (i in 0 until arr.length()) {
-                            val cidr = arr.optString(i)
-                            val slash = cidr.lastIndexOf('/')
-                            if (slash <= 0) continue
-                            val addr = cidr.substring(0, slash)
-                            val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
-                            builder.addAddress(addr, bits)
+                    var appliedExclusions = false
+                    fun buildBuilder(useExclusions: Boolean): Builder {
+                        val builder = Builder()
+                            .setSession(EngineHub.profileName.ifEmpty { "Wisteria" })
+                            .setMtu(opts.optInt("mtu", TUN_MTU))
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
+                        for (key in listOf("inet4", "inet6")) {
+                            val arr = opts.optJSONArray(key) ?: continue
+                            for (i in 0 until arr.length()) {
+                                val cidr = arr.optString(i)
+                                val slash = cidr.lastIndexOf('/')
+                                if (slash <= 0) continue
+                                val addr = cidr.substring(0, slash)
+                                val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
+                                builder.addAddress(addr, bits)
+                            }
                         }
+                        val routes = opts.optJSONArray("routes")
+                        if (routes != null && routes.length() > 0) {
+                            for (i in 0 until routes.length()) {
+                                val cidr = routes.optString(i)
+                                val slash = cidr.lastIndexOf('/')
+                                if (slash <= 0) continue
+                                val addr = cidr.substring(0, slash)
+                                val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
+                                builder.addRoute(addr, bits)
+                            }
+                        } else {
+                            builder.addRoute("0.0.0.0", 0)
+                        }
+                        // In L4 Wisteria mode, point Android's TUN DNS to 172.19.0.2
+                        // (not 8.8.8.8) so Private DNS Auto probes 172.19.0.2:853,
+                        // gets rejected immediately by sing-box, and falls back to
+                        // plain DNS on :53 intercepted by hijack-dns.
+                        builder.addDnsServer(
+                            if (isWisteriaL4) SingboxLinks.WISTERIA_L4_TUN_DNS else tunDns()
+                        )
+                        applySplitApps(builder)
+                        appliedExclusions = false
+                        if (useExclusions && exclusions.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            for (prefix in exclusions) {
+                                try {
+                                    builder.excludeRoute(prefix)
+                                } catch (e: Exception) {
+                                    android.util.Log.w("WisteriaVpn", "excludeRoute $prefix", e)
+                                }
+                            }
+                            appliedExclusions = true
+                        }
+                        return builder
                     }
-                    val routes = opts.optJSONArray("routes")
-                    if (routes != null && routes.length() > 0) {
-                        for (i in 0 until routes.length()) {
-                            val cidr = routes.optString(i)
-                            val slash = cidr.lastIndexOf('/')
-                            if (slash <= 0) continue
-                            val addr = cidr.substring(0, slash)
-                            val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
-                            builder.addRoute(addr, bits)
-                        }
+                    val started = System.currentTimeMillis()
+                    val pfd = if (isWisteriaL4 && exclusions.isNotEmpty()) {
+                        establishGuarded(::buildBuilder)
                     } else {
-                        builder.addRoute("0.0.0.0", 0)
+                        buildBuilder(false).establish()
+                    } ?: return -1
+                    if (isWisteriaL4 && appliedExclusions) {
+                        EngineHub.appLog(
+                            "маршрутизация: ${exclusions.size} подсетей идут напрямую " +
+                                "(${System.currentTimeMillis() - started} мс)"
+                        )
                     }
-                    builder.addDnsServer(tunDns())
-                    applySplitApps(builder)
-                    val pfd = builder.establish() ?: return -1
                     if (isTearingDown || userStopped) {
                         runCatching { pfd.close() }
                         return -1
@@ -561,7 +617,7 @@ class WisteriaVpnService : VpnService() {
         var myEpoch: Long = synchronized(stateLock) {
             when {
                 starting -> -1L
-                tun != null || engineIsBox -> {
+                tun != null || boxTun != null || engineIsBox || engineIsL4 -> {
                     if (targetId.isNotEmpty() && targetId == EngineHub.profileId) {
                         -1L
                     } else {
@@ -652,8 +708,35 @@ class WisteriaVpnService : VpnService() {
         return when (v) { "fast", "balance", "stealth" -> v; else -> "stealth" }
     }
 
+    private fun buildWisteriaConfig(profile: JSONObject, settings: JSONObject): JSONObject {
+        val cfg = JSONObject()
+            .put("priv", profile.optString("client_priv"))
+            .put("name", profile.optString("name"))
+            .put("preset", presetOf(profile, settings))
+            .put("servers", TlsTransport.engineServers(profile))
+            .put("quietHealth", settings.optBoolean("quiet_health"))
+            .put("intlsShaping", settings.optBoolean("intls_shaping"))
+        settings.optString("tls_fingerprint").trim().takeIf { it.isNotEmpty() }?.let {
+            cfg.put("tlsFingerprint", it)
+        }
+        profile.optJSONObject("fields")?.let { fields ->
+            fields.optString("min_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("min_pad", it) }
+            fields.optString("max_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("max_pad", it) }
+            fields.optString("mimic").toIntOrNull()?.takeIf { it != 0 }?.let { cfg.put("mimic", it) }
+            fields.optString("obf_mu").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_mu", it) }
+            fields.optString("obf_sigma").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_sigma", it) }
+            fields.optString("pow").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("pow", it) }
+        }
+        return cfg
+    }
+
     private fun startWisteria(profile: JSONObject, myEpoch: Long) {
         val settings = AndroidStore(this).settings()
+        val useLegacyL3 = settings.optBoolean("wisteria_l3_tun", false)
+        if (!useLegacyL3) {
+            startWisteriaL4(profile, settings, myEpoch)
+            return
+        }
         val bypassRU = !settings.optBoolean("no_bypass_ru", false)
         val customCidrs = settings.optString("wisteria_direct_cidrs")
         val canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -709,32 +792,19 @@ class WisteriaVpnService : VpnService() {
                     "(${System.currentTimeMillis() - started} мс)"
             )
         }
-        tun = fd
+        synchronized(stateLock) {
+            engineIsBox = false
+            engineIsL4 = false
+            tun = fd
+        }
         EngineHub.resetDiag()
         EngineHub.profileId = profile.optString("id")
         EngineHub.profileName = profile.optString("name")
         EngineHub.profileType = "wisteria"
         EngineHub.updateEngineState("connecting", 1, "")
-        EngineHub.appLog("подключение к «${EngineHub.profileName}»…")
+        EngineHub.appLog("подключение к «${EngineHub.profileName}» (L3 TUN)…")
 
-        val cfg = JSONObject()
-            .put("priv", profile.optString("client_priv"))
-            .put("name", profile.optString("name"))
-            .put("preset", presetOf(profile, settings))
-            .put("servers", TlsTransport.engineServers(profile))
-            .put("quietHealth", settings.optBoolean("quiet_health"))
-            .put("intlsShaping", settings.optBoolean("intls_shaping"))
-        settings.optString("tls_fingerprint").trim().takeIf { it.isNotEmpty() }?.let {
-            cfg.put("tlsFingerprint", it)
-        }
-        profile.optJSONObject("fields")?.let { fields ->
-            fields.optString("min_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("min_pad", it) }
-            fields.optString("max_pad").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("max_pad", it) }
-            fields.optString("mimic").toIntOrNull()?.takeIf { it != 0 }?.let { cfg.put("mimic", it) }
-            fields.optString("obf_mu").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_mu", it) }
-            fields.optString("obf_sigma").toDoubleOrNull()?.takeIf { it != 0.0 }?.let { cfg.put("obf_sigma", it) }
-            fields.optString("pow").toIntOrNull()?.takeIf { it > 0 }?.let { cfg.put("pow", it) }
-        }
+        val cfg = buildWisteriaConfig(profile, settings)
 
         EngineHub.pushEvent("state", statusJson("connecting", attempt = 1))
         try {
@@ -759,6 +829,61 @@ class WisteriaVpnService : VpnService() {
             }
         } catch (e: Exception) {
             EngineHub.coreLog("start failed: ${e.message}")
+            teardown(pushState = false)
+            abortSession("wisteria", trimErr(e.message) ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun startWisteriaL4(profile: JSONObject, settings: JSONObject, myEpoch: Long) {
+        val name = profile.optString("name").ifEmpty { "Wisteria" }
+        val boxCfg = try {
+            SingboxLinks.buildWisteriaL4Config(
+                name,
+                settings,
+                cachePath = "${filesDir.absolutePath}/cache.db",
+                rulesetPaths = Rulesets.paths(this),
+            )
+        } catch (e: Exception) {
+            EngineHub.appLog("конфиг L4: ${e.message}")
+            abortSession("wisteria", "конфиг L4: ${trimErr(e.message)}")
+            return
+        }
+        synchronized(stateLock) {
+            engineIsBox = false
+            engineIsL4 = true
+        }
+        EngineHub.resetDiag()
+        EngineHub.profileId = profile.optString("id")
+        EngineHub.profileName = name
+        EngineHub.profileType = "wisteria"
+        EngineHub.updateEngineState("connecting", 1, "")
+        EngineHub.appLog("подключение к «${EngineHub.profileName}» (экспериментальный режим L4 TUN: sing-box → SOCKS5)…")
+
+        val cfg = buildWisteriaConfig(profile, settings)
+
+        EngineHub.pushEvent("state", statusJson("connecting", attempt = 1))
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val nets = cm?.let { physicalNetworks(it) } ?: emptyList()
+            val hasNet = nets.isNotEmpty()
+            lastNetAvailable = hasNet
+            wasOffline = !hasNet
+            runCatching {
+                val underlying = cm?.let { underlyingCandidates(it, nets) } ?: emptyList()
+                updateUnderlyingNetworks(underlying, force = true)
+            }
+            Mobile.setNetworkAvailable(hasNet)
+            Mobile.startL4(cfg.toString(), boxCfg, callback)
+            registerBoxNetworkMonitor(notifyWisteria = true)
+            if (epochChanged(myEpoch)) {
+                EngineHub.appLog("отмена пришла во время запуска — останавливаю")
+                teardown(pushState = true)
+                stopSelf()
+            } else {
+                startWatchdog()
+            }
+        } catch (e: Exception) {
+            EngineHub.coreLog("startL4 failed: ${e.message}")
             teardown(pushState = false)
             abortSession("wisteria", trimErr(e.message) ?: e.javaClass.simpleName)
         }
@@ -849,9 +974,14 @@ class WisteriaVpnService : VpnService() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
-    private fun registerBoxNetworkMonitor() {
+    private fun registerBoxNetworkMonitor(notifyWisteria: Boolean = false) {
         unregisterBoxNetworkMonitor()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (notifyWisteria) {
+            val initialNet = try { physicalNetwork(cm) } catch (_: Throwable) { null }
+            lastActiveNetHandle = initialNet?.networkHandle
+            lastLinkSignature = initialNet?.let { linkSignature(cm, it) }
+        }
 
         fun reportDefault() {
             if (userStopped || isTearingDown) return
@@ -860,16 +990,50 @@ class WisteriaVpnService : VpnService() {
             } catch (_: Throwable) {
                 emptyList()
             }
+            val hasNet = nets.isNotEmpty()
             runCatching {
-                updateUnderlyingNetworks(underlyingCandidates(cm, nets))
+                updateUnderlyingNetworks(if (hasNet) underlyingCandidates(cm, nets) else emptyList())
+            }
+            if (notifyWisteria) {
+                if (hasNet != lastNetAvailable) {
+                    lastNetAvailable = hasNet
+                    runCatching { Mobile.setNetworkAvailable(hasNet) }
+                }
+                if (!hasNet) {
+                    wasOffline = true
+                    lastActiveNetHandle = null
+                    lastLinkSignature = null
+                } else {
+                    val primary = nets.first()
+                    val currentHandle = primary.networkHandle
+                    val currentSig = linkSignature(cm, primary)
+                    val recoveredFromOffline = wasOffline
+                    wasOffline = false
+                    val changed = recoveredFromOffline ||
+                        (lastActiveNetHandle != null && (currentHandle != lastActiveNetHandle || currentSig != lastLinkSignature))
+                    lastActiveNetHandle = currentHandle
+                    lastLinkSignature = currentSig
+                    if (recoveredFromOffline) {
+                        runCatching { Mobile.kickRetry() }
+                    } else if (changed) {
+                        val engState = try {
+                            JSONObject(Mobile.status()).optString("state")
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (engState != "connected") {
+                            runCatching { Mobile.kickRetry() }
+                        }
+                    }
+                }
             }
             val active = nets.firstOrNull() ?: run {
-                Mobile.boxUpdateDefaultInterface("", -1, false, false)
+                runCatching { Mobile.boxUpdateDefaultInterface("", -1, false, false) }
                 return
             }
             val name = cm.getLinkProperties(active)?.interfaceName
             if (name.isNullOrEmpty()) {
-                Mobile.boxUpdateDefaultInterface("", -1, false, false)
+                runCatching { Mobile.boxUpdateDefaultInterface("", -1, false, false) }
                 return
             }
             val idx = try {
@@ -878,7 +1042,7 @@ class WisteriaVpnService : VpnService() {
             val caps = cm.getNetworkCapabilities(active)
             val expensive =
                 caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
-            Mobile.boxUpdateDefaultInterface(name, idx, expensive, false)
+            runCatching { Mobile.boxUpdateDefaultInterface(name, idx, expensive, false) }
         }
 
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -1109,6 +1273,7 @@ class WisteriaVpnService : VpnService() {
                     val snap = Triple(engineIsBox, boxTun, tun)
                     boxTun = null
                     engineIsBox = false
+                    engineIsL4 = false
                     tun = null
                     snap
                 }
@@ -1121,14 +1286,14 @@ class WisteriaVpnService : VpnService() {
                 lastNotifText = ""
                 if (pushState) EngineHub.pushEvent("state", statusJson("disconnected"))
                 WisteriaTileService.refresh(this)
+                unregisterBoxNetworkMonitor()
+                unregisterWisteriaNetworkMonitor()
                 if (wasBox) {
-                    unregisterBoxNetworkMonitor()
                     runCatching { Mobile.boxStop() }
-                    runCatching { boxFd?.close() }
                 } else {
                     runCatching { Mobile.stop() }
                 }
-                unregisterWisteriaNetworkMonitor()
+                runCatching { boxFd?.close() }
                 runCatching { tunFd?.close() }
                 if (!keepForeground) {
                     try {

@@ -89,6 +89,8 @@ const I18N = {
     "set.intlsShapingNote": "первые ~2 КБ нового потока — записями ≤400 Б; только TLS",
     "set.tlsFingerprint": "TLS-отпечаток (uTLS)",
     "set.tlsFingerprintNote": "фиксированный ClientHello для transport = tls (по умолчанию Firefox 120)",
+    "set.wistL3Tun": "Устаревший L3 TUN",
+    "set.wistL3TunNote": "включите, если новый L4 TUN (sing-box → SOCKS5) нестабилен; по умолчанию выкл",
     "sec.split": "Split-tunnel по приложениям",
     "set.splitMode": "Режим",
     "set.splitOff": "Весь трафик в туннель",
@@ -251,6 +253,8 @@ const I18N = {
     "set.intlsShapingNote": "first ~2 KB of a new stream as <=400B records; TLS only",
     "set.tlsFingerprint": "TLS fingerprint (uTLS)",
     "set.tlsFingerprintNote": "fixed ClientHello profile for transport = tls (default Firefox 120)",
+    "set.wistL3Tun": "Legacy L3 TUN",
+    "set.wistL3TunNote": "enable if the new L4 TUN (sing-box → SOCKS5) is unstable; off by default",
     "sec.split": "Per-app split tunnel",
     "set.splitMode": "Mode",
     "set.splitOff": "All traffic through the tunnel",
@@ -1084,6 +1088,9 @@ function renderSettings() {
           <option value="360_11_0">360_11_0</option>
           <option value="qq_11_1">qq_11_1</option>
         </select>
+        ${isAndroid ? `
+        <label>${esc(t("set.wistL3Tun"))}<span class="set-note">${esc(t("set.wistL3TunNote"))}</span></label>
+        <label class="switch"><input id="s-wist-l3tun" type="checkbox"/><span class="slider"></span></label>` : ""}
       </div>
     </div>
     <div class="settings-section">
@@ -1731,6 +1738,7 @@ async function fillSettingsForm(s) {
   setc("s-quiethealth", s.quiet_health);
   setc("s-intlsshaping", s.intls_shaping);
   setv("s-tlsfp", s.tls_fingerprint || "");
+  setc("s-wist-l3tun", s.wisteria_l3_tun);
   setv("s-splitmode", S.splitMode);
   renderSplitList();
   setv("s-remotedns", s.remote_dns || "");
@@ -1801,6 +1809,7 @@ async function saveSettings(opts) {
     intls_shaping: g("s-intlsshaping") ? $("s-intlsshaping").checked : cur.intls_shaping,
     intls_shaping_v3_migration: cur.intls_shaping_v3_migration !== false,
     tls_fingerprint: g("s-tlsfp") ? $("s-tlsfp").value : (cur.tls_fingerprint || ""),
+    wisteria_l3_tun: g("s-wist-l3tun") ? $("s-wist-l3tun").checked : !!cur.wisteria_l3_tun,
     split_mode: S.splitMode,
     split_apps: S.splitApps,
     remote_dns: g("s-remotedns") ? $("s-remotedns").value.trim() : cur.remote_dns,

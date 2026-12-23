@@ -254,6 +254,12 @@ object SingboxLinks {
      *  depends on DNS that only exists once the tunnel is up. */
     internal const val DNS_DIRECT_TAG = "dns-direct"
 
+    /** Placeholder replaced by the Go mobile L4 engine with the local SOCKS5 port. */
+    internal const val WISTERIA_SOCKS_PORT_PLACEHOLDER = "__WISTERIA_SOCKS_PORT__"
+
+    /** Virtual DNS endpoint inside the L4 TUN subnet (172.19.0.1/30). */
+    internal const val WISTERIA_L4_TUN_DNS = "172.19.0.2"
+
     /** Full sing-box config for the profile's raw link: tun inbound, the
      *  parsed outbound, DNS and route. The optional settings carry the
      *  routing tab (bypass_lan, route_direct, route_block, remote_dns,
@@ -265,8 +271,52 @@ object SingboxLinks {
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
     ): String {
-        val s = settings ?: JSONObject()
         val outbound = buildOutbound(raw, name)
+        return buildConfigWithOutbound(
+            outbound = outbound,
+            attachDomainResolver = true,
+            rejectLocalDot = false,
+            settings = settings,
+            cachePath = cachePath,
+            rulesetPaths = rulesetPaths,
+        )
+    }
+
+    /** Full sing-box config template for experimental Wisteria Android L4 TUN:
+     *  sing-box owns the TUN and routes into Wisteria's local SOCKS5 server
+     *  whose ephemeral port is substituted by the Go side at start time. */
+    fun buildWisteriaL4Config(
+        name: String,
+        settings: JSONObject? = null,
+        cachePath: String? = null,
+        rulesetPaths: Map<String, String> = emptyMap(),
+    ): String {
+        val outbound = JSONObject()
+            .put("type", "socks")
+            .put("tag", "proxy")
+            .put("server", "127.0.0.1")
+            .put("server_port", WISTERIA_SOCKS_PORT_PLACEHOLDER)
+            .put("version", "5")
+            .put("udp_over_tcp", false)
+        return buildConfigWithOutbound(
+            outbound = outbound,
+            attachDomainResolver = false,
+            rejectLocalDot = true,
+            settings = settings,
+            cachePath = cachePath,
+            rulesetPaths = rulesetPaths,
+        )
+    }
+
+    private fun buildConfigWithOutbound(
+        outbound: JSONObject,
+        attachDomainResolver: Boolean,
+        rejectLocalDot: Boolean,
+        settings: JSONObject? = null,
+        cachePath: String? = null,
+        rulesetPaths: Map<String, String> = emptyMap(),
+    ): String {
+        val s = settings ?: JSONObject()
 
         val blockDomains = JSONArray()
         val blockIps = JSONArray()
@@ -301,6 +351,18 @@ object SingboxLinks {
             .put(JSONObject().put("action", "sniff"))
             .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
             .put(JSONObject().put("port", 53).put("action", "hijack-dns"))
+        if (rejectLocalDot) {
+            // Reject Android Private DNS (Auto) DoT probes to 172.19.0.2:853
+            // immediately so netd falls back to plain DNS on :53, which
+            // hijack-dns intercepts and sends over TCP inside Wisteria. Placed
+            // before bypass_lan because 172.16.0.0/12 contains 172.19.0.2/32.
+            rules.put(
+                JSONObject()
+                    .put("ip_cidr", JSONArray().put("$WISTERIA_L4_TUN_DNS/32"))
+                    .put("port", JSONArray().put(853))
+                    .put("action", "reject"),
+            )
+        }
         if (hasBlock) {
             rules.put(JSONObject().put("outbound", "block").apply {
                 if (blockDomains.length() > 0) put("domain_suffix", blockDomains)
@@ -337,12 +399,14 @@ object SingboxLinks {
                 .put("action", "reject"),
         )
 
-        // The proxy outbound resolves the SERVER's own domain through
-        // dns-direct. With a single resolver tagged dns-remote (which itself
-        // is routed through "proxy") a domain-based server could not be
-        // looked up until the tunnel was already up: a deadlock the box
-        // reported as an endless start retry.
-        outbound.put("domain_resolver", DNS_DIRECT_TAG)
+        if (attachDomainResolver) {
+            // The proxy outbound resolves the SERVER's own domain through
+            // dns-direct. With a single resolver tagged dns-remote (which itself
+            // is routed through "proxy") a domain-based server could not be
+            // looked up until the tunnel was already up: a deadlock the box
+            // reported as an endless start retry.
+            outbound.put("domain_resolver", DNS_DIRECT_TAG)
+        }
 
         val outbounds = JSONArray()
             .put(outbound)
@@ -440,9 +504,10 @@ object SingboxLinks {
     internal fun parseDnsServer(raw0: String, tag: String = DNS_REMOTE_TAG, detour: String? = null): JSONObject {
         val raw = raw0.trim()
         if (raw.isEmpty() || raw.equals("local", ignoreCase = true)) {
-            // No remote resolver configured: 8.8.8.8 over UDP, proxied.
+            // No remote resolver configured: 8.8.8.8 over TCP, proxied (matches
+            // Desktop/TUI and avoids UDP drops / association churn over L4).
             return JSONObject()
-                .put("type", "udp")
+                .put("type", "tcp")
                 .put("tag", tag)
                 .put("server", "8.8.8.8")
                 .apply { detour?.let { put("detour", it) } }

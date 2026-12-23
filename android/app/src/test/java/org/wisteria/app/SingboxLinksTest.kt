@@ -100,7 +100,7 @@ class SingboxLinksTest {
         val direct = servers.getJSONObject(1)
         assertEquals(SingboxLinks.DNS_REMOTE_TAG, remote.getString("tag"))
         assertEquals("proxy", remote.getString("detour"))
-        assertEquals("udp", remote.getString("type"))
+        assertEquals("tcp", remote.getString("type"))
         assertEquals("8.8.8.8", remote.getString("server"))
         assertEquals(SingboxLinks.DNS_DIRECT_TAG, direct.getString("tag"))
         assertEquals("direct", direct.getString("detour"))
@@ -142,12 +142,12 @@ class SingboxLinksTest {
     }
 
     @Test
-    fun localResolverFallsBackToProxiedUdp() {
+    fun localResolverFallsBackToProxiedTcp() {
         // "local" would mean the system resolver, which inside the TUN is the
         // resolver we are replacing (and a classic loop). It falls back to the
-        // same proxied UDP default as an empty value.
+        // same proxied TCP default as an empty value.
         val o = SingboxLinks.parseDnsServer("local", "d", null)
-        assertEquals("udp", o.getString("type"))
+        assertEquals("tcp", o.getString("type"))
         assertEquals("8.8.8.8", o.getString("server"))
     }
 
@@ -281,5 +281,94 @@ class SingboxLinksTest {
         assertEquals("9.9.9.9", SingboxLinks.parseTunDns("tcp://9.9.9.9/dns-query"))
         assertEquals("8.8.8.8", SingboxLinks.parseTunDns("https://dns.google/dns-query"))
         assertEquals("8.8.8.8", SingboxLinks.parseTunDns("[2606:4700:4700::1111]:53"))
+    }
+
+    @Test
+    fun buildWisteriaL4ConfigWiresSocksPlaceholderTcpDnsAndFailFastRules() {
+        val settings = JSONObject()
+            .put("bypass_lan", true)
+            .put("tun_stack", "gvisor")
+            .put("route_block", "ads.example.com")
+            .put("route_direct", "local.example.org")
+        val raw = SingboxLinks.buildWisteriaL4Config("Finland", settings, "/data/cache.db")
+        assertTrue(
+            "template must contain exact quoted placeholder for Go substitution",
+            raw.contains("\"server_port\":\"__WISTERIA_SOCKS_PORT__\""),
+        )
+
+        val c = JSONObject(raw)
+
+        // Proxy outbound: local SOCKS5 without domain_resolver
+        val proxy = c.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("socks", proxy.getString("type"))
+        assertEquals("proxy", proxy.getString("tag"))
+        assertEquals("127.0.0.1", proxy.getString("server"))
+        assertEquals("__WISTERIA_SOCKS_PORT__", proxy.getString("server_port"))
+        assertEquals("5", proxy.getString("version"))
+        assertFalse(proxy.getBoolean("udp_over_tcp"))
+        assertFalse("literal 127.0.0.1 must not set domain_resolver", proxy.has("domain_resolver"))
+
+        // DNS: tcp://8.8.8.8 default, ipv4_only, independent_cache
+        val dns = c.getJSONObject("dns")
+        assertEquals("ipv4_only", dns.getString("strategy"))
+        assertTrue(dns.getBoolean("independent_cache"))
+        assertEquals(SingboxLinks.DNS_REMOTE_TAG, dns.getString("final"))
+        val remoteDns = dns.getJSONArray("servers").getJSONObject(0)
+        assertEquals("tcp", remoteDns.getString("type"))
+        assertEquals("8.8.8.8", remoteDns.getString("server"))
+        assertEquals("proxy", remoteDns.getString("detour"))
+
+        // TUN inbound
+        val tun = c.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("tun", tun.getString("type"))
+        assertEquals(1400, tun.getInt("mtu"))
+        assertTrue(tun.getBoolean("auto_route"))
+        assertEquals("gvisor", tun.getString("stack"))
+        assertEquals("[\"172.19.0.1/30\",\"fdfe:dcba:9876::1/126\"]", tun.getJSONArray("address").toString())
+
+        // Route rules: hijack-dns, 172.19.0.2:853 reject BEFORE bypass_lan, udp:443 reject, ip_version 6 reject
+        val route = c.getJSONObject("route")
+        assertEquals("proxy", route.getString("final"))
+        val rules = route.getJSONArray("rules")
+        var dotRejectIdx = -1
+        var bypassLanIdx = -1
+        var hasPort53Hijack = false
+        var hasQuicReject = false
+        var hasV6Reject = false
+        for (i in 0 until rules.length()) {
+            val r = rules.getJSONObject(i)
+            if (r.optInt("port", -1) == 53 && r.optString("action") == "hijack-dns") {
+                hasPort53Hijack = true
+            }
+            val cidrs = r.optJSONArray("ip_cidr")
+            val ports = r.optJSONArray("port")
+            val net = r.optJSONArray("network")
+            if (r.optString("action") == "reject" &&
+                cidrs != null && cidrs.length() == 1 && cidrs.optString(0) == "172.19.0.2/32" &&
+                ports != null && ports.length() == 1 && ports.optInt(0) == 853
+            ) {
+                dotRejectIdx = i
+            }
+            if (r.optString("outbound") == "direct" && cidrs != null && cidrs.length() > 1) {
+                bypassLanIdx = i
+            }
+            if (r.optString("action") == "reject" &&
+                net != null && net.length() == 1 && net.optString(0) == "udp" &&
+                ports != null && ports.length() == 1 && ports.optInt(0) == 443
+            ) {
+                hasQuicReject = true
+            }
+            if (r.optInt("ip_version", 0) == 6 && r.optString("action") == "reject") {
+                hasV6Reject = true
+            }
+        }
+        assertTrue("missing port 53 hijack-dns", hasPort53Hijack)
+        assertTrue("missing 172.19.0.2/32:853 reject rule", dotRejectIdx >= 0)
+        assertTrue("172.19.0.2:853 reject must precede bypass_lan", bypassLanIdx > dotRejectIdx)
+        assertTrue("missing udp:443 reject rule", hasQuicReject)
+        assertTrue("missing ip_version=6 reject rule", hasV6Reject)
+
+        // Cache file
+        assertEquals("/data/cache.db", c.getJSONObject("experimental").getJSONObject("cache_file").getString("path"))
     }
 }
