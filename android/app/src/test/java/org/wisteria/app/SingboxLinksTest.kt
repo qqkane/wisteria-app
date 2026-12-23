@@ -103,7 +103,7 @@ class SingboxLinksTest {
         assertEquals("tcp", remote.getString("type"))
         assertEquals("8.8.8.8", remote.getString("server"))
         assertEquals(SingboxLinks.DNS_DIRECT_TAG, direct.getString("tag"))
-        assertEquals("direct", direct.getString("detour"))
+        assertFalse("dns-direct must omit detour for sing-box 1.14+", direct.has("detour"))
         assertEquals("1.1.1.1", direct.getString("server"))
     }
 
@@ -287,7 +287,7 @@ class SingboxLinksTest {
     fun buildWisteriaL4ConfigWiresSocksPlaceholderTcpDnsAndFailFastRules() {
         val settings = JSONObject()
             .put("bypass_lan", true)
-            .put("tun_stack", "gvisor")
+            .put("tun_stack", "mixed")
             .put("route_block", "ads.example.com")
             .put("route_direct", "local.example.org")
         val raw = SingboxLinks.buildWisteriaL4Config("Finland", settings, "/data/cache.db")

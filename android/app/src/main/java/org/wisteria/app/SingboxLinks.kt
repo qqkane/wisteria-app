@@ -302,6 +302,7 @@ object SingboxLinks {
             outbound = outbound,
             attachDomainResolver = false,
             rejectLocalDot = true,
+            forceGvisorStack = true,
             settings = settings,
             cachePath = cachePath,
             rulesetPaths = rulesetPaths,
@@ -312,6 +313,7 @@ object SingboxLinks {
         outbound: JSONObject,
         attachDomainResolver: Boolean,
         rejectLocalDot: Boolean,
+        forceGvisorStack: Boolean = false,
         settings: JSONObject? = null,
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
@@ -417,8 +419,15 @@ object SingboxLinks {
 
         // TUN stack / strict route come from the settings screen (they were
         // hardcoded to "mixed"/false, so the UI toggles did nothing).
-        val tunStack = s.optString("tun_stack", "mixed").let {
-            if (it in setOf("mixed", "gvisor", "system")) it else "mixed"
+        // L4 Wisteria mode forces pure userspace "gvisor" because Android
+        // VpnService lacks root/netd privileges for system/mixed TCP listeners
+        // and IPv6 ULA DAD can fail bind([fdfe:dcba:9876::1]:0).
+        val tunStack = if (forceGvisorStack) {
+            "gvisor"
+        } else {
+            s.optString("tun_stack", "mixed").let {
+                if (it in setOf("mixed", "gvisor", "system")) it else "mixed"
+            }
         }
         val tunStrict = s.optBoolean("tun_strict_route", false)
 
@@ -487,11 +496,13 @@ object SingboxLinks {
      */
     internal fun dnsServers(s: JSONObject): JSONArray {
         val remote = parseDnsServer(s.optString("remote_dns"), DNS_REMOTE_TAG, detour = "proxy")
+        // Omit "detour": in sing-box 1.14+, pointing detour at an empty direct
+        // outbound fails Start() with "detour to an empty direct outbound makes
+        // no sense". Without detour, sing-box dials directly by default.
         val direct = JSONObject()
             .put("type", "udp")
             .put("tag", DNS_DIRECT_TAG)
             .put("server", "1.1.1.1")
-            .put("detour", "direct")
         return JSONArray().put(remote).put(direct)
     }
 
