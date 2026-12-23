@@ -733,7 +733,7 @@ class WisteriaBridge(activity: MainActivity) {
 
     private val extIpChecking = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private fun requestExtIP() {
+    private fun requestExtIP(retryOnFail: Boolean = true) {
         if (!extIpChecking.compareAndSet(false, true)) return
         ioPool.execute {
             try {
@@ -752,8 +752,24 @@ class WisteriaBridge(activity: MainActivity) {
                         lastError = e
                     }
                 }
-                if (ip.isNotEmpty()) EngineHub.pushEvent("extip", JSONObject().put("ip", ip))
-                else EngineHub.pushEvent("extip", JSONObject().put("error", lastError?.message ?: "пустой ответ"))
+                if (ip.isNotEmpty()) {
+                    EngineHub.pushEvent("extip", JSONObject().put("ip", ip))
+                } else {
+                    // Right after connect the tunnel queue can briefly settle;
+                    // retry once in 10 s instead of leaving "IP: -" forever.
+                    EngineHub.pushEvent("extip", JSONObject().put("error", lastError?.message ?: "пустой ответ"))
+                    if (retryOnFail) {
+                        Thread({
+                            try {
+                                Thread.sleep(10_000L)
+                                if (JSONObject(Mobile.status()).optString("state") == "connected") {
+                                    requestExtIP(retryOnFail = false)
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }, "wisteria-extip-retry").apply { isDaemon = true }.start()
+                    }
+                }
             } catch (e: Exception) {
                 EngineHub.pushEvent("extip", JSONObject().put("error", e.message ?: ""))
             } finally {
