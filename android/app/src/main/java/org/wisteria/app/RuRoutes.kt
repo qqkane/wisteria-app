@@ -84,6 +84,22 @@ object RuRoutes {
     }
 
     /**
+     * Collapsed IPv4 prefixes as plain "a.b.c.d/n" strings (for sing-box
+     * `ip_cidr` rules). Unlike [ipv4], usable on every API level: the L4
+     * engine carries the RU bypass inside sing-box instead of handing
+     * thousands of prefixes to `VpnService.Builder.excludeRoute`, whose
+     * LinkProperties parcel exceeds the Binder limit and prevents the VPN
+     * network from ever being validated.
+     */
+    @RequiresApi(33)
+    fun ipv4Cidrs(context: Context): List<String> =
+        cidrStrings(ipv4(context).asList())
+
+    /** "a.b.c.d/n" rendering of [IpPrefix]es (IPv4 only). */
+    fun cidrStrings(prefixes: Collection<IpPrefix>): List<String> =
+        prefixes.map { "${it.address.hostAddress}/${it.prefixLength}" }
+
+    /**
      * User-supplied IPv4 routes ("203.0.113.0/24" or a bare address), one per
      * line, comma or semicolon; '#' starts a comment. Only IPv4: the engine
      * relays IPv4, and an excluded v6 prefix would silently un-tunnel it.

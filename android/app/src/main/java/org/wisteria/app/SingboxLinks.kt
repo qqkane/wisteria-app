@@ -290,6 +290,12 @@ object SingboxLinks {
         settings: JSONObject? = null,
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
+        /** RU-bypass (and custom direct) CIDRs carried as a sing-box
+         *  `ip_cidr -> direct` rule, NOT as Android `excludeRoute`s: the
+         *  full list (~8664 prefixes) makes the LinkProperties parcel
+         *  exceed the Binder limit, so ConnectivityService never notifies
+         *  NetworkMonitor and the VPN network is never validated. */
+        ruDirectIps: List<String> = emptyList(),
     ): String {
         val outbound = JSONObject()
             .put("type", "socks")
@@ -306,6 +312,7 @@ object SingboxLinks {
             settings = settings,
             cachePath = cachePath,
             rulesetPaths = rulesetPaths,
+            extraDirectIps = ruDirectIps,
         )
     }
 
@@ -317,6 +324,7 @@ object SingboxLinks {
         settings: JSONObject? = null,
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
+        extraDirectIps: List<String> = emptyList(),
     ): String {
         val s = settings ?: JSONObject()
 
@@ -346,6 +354,9 @@ object SingboxLinks {
                 RouteKind.DOMAIN -> directDomains.put(e.value)
                 RouteKind.GEOIP, RouteKind.GEOSITE -> directSets.put(useSet(e.value))
             }
+        }
+        for (cidr in extraDirectIps) {
+            if (isCidr(cidr)) directIps.put(cidr)
         }
         val hasBlock = blockDomains.length() > 0 || blockIps.length() > 0 || blockSets.length() > 0
 

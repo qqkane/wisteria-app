@@ -371,4 +371,29 @@ class SingboxLinksTest {
         // Cache file
         assertEquals("/data/cache.db", c.getJSONObject("experimental").getJSONObject("cache_file").getString("path"))
     }
+
+    @Test
+    fun buildWisteriaL4ConfigCarriesRuBypassAsDirectRuleNotExcludeRoute() {
+        // RU bypass must live in sing-box, not in Android excludeRoute: the
+        // full list (~8664 prefixes) overflows the LinkProperties Binder
+        // parcel and the VPN network never gets VALIDATED.
+        val raw = SingboxLinks.buildWisteriaL4Config(
+            "Finland",
+            JSONObject(),
+            "/data/cache.db",
+            ruDirectIps = listOf("77.88.8.0/24", "193.0.0.0/8", "not-a-cidr"),
+        )
+        val rules = JSONObject(raw).getJSONObject("route").getJSONArray("rules")
+        var found = false
+        for (i in 0 until rules.length()) {
+            val r = rules.getJSONObject(i)
+            val cidrs = r.optJSONArray("ip_cidr") ?: continue
+            if (r.optString("outbound") == "direct" && cidrs.length() == 2 &&
+                cidrs.optString(0) == "77.88.8.0/24" && cidrs.optString(1) == "193.0.0.0/8"
+            ) {
+                found = true
+            }
+        }
+        assertTrue("missing ip_cidr -> direct rule with RU prefixes", found)
+    }
 }

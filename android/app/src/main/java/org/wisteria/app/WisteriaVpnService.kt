@@ -60,6 +60,15 @@ class WisteriaVpnService : VpnService() {
         private const val DNS = "8.8.8.8"
 
         /**
+         * Cap for `Builder.excludeRoute` prefixes: each one inflates the
+         * LinkProperties parcel that ConnectivityService sends to
+         * NetworkMonitor, and ~8664 RU prefixes push it past the Binder
+         * limit (the network then never gets VALIDATED). 2000 keeps the
+         * parcel far below 1 MB on every API level.
+         */
+        private const val MAX_EXCLUDED_ROUTES = 2000
+
+        /**
          * Returns physical internet-capable networks in deterministic order:
          * validated networks first, then unvalidated fallback networks,
          * ordered by transport preference (Wi-Fi/Ethernet before Cellular)
@@ -391,94 +400,51 @@ class WisteriaVpnService : VpnService() {
         override fun onOpenTun(optionsJson: String?): Int {
             try {
                 val opts = try { JSONObject(optionsJson ?: "{}") } catch (_: Exception) { JSONObject() }
+                // Wisteria L4 bypasses RU/custom CIDRs inside sing-box (see
+                // startWisteriaL4), never via Builder.excludeRoute: ~8664
+                // excluded prefixes make the LinkProperties parcel exceed
+                // the Binder limit, ConnectivityService fails to notify
+                // NetworkMonitor and the VPN network never becomes VALIDATED.
                 val isWisteriaL4 = EngineHub.profileType == "wisteria"
-                val exclusions: List<android.net.IpPrefix> = if (isWisteriaL4) {
-                    val settings = AndroidStore(this@WisteriaVpnService).settings()
-                    val bypassRU = !settings.optBoolean("no_bypass_ru", false)
-                    val customCidrs = settings.optString("wisteria_direct_cidrs")
-                    val canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                    if (canExclude) {
-                        val out = ArrayList<android.net.IpPrefix>(8000)
-                        if (bypassRU) out.addAll(RuRoutes.ipv4(this@WisteriaVpnService))
-                        out.addAll(RuRoutes.parseList(customCidrs))
-                        out
-                    } else {
-                        if (bypassRU || customCidrs.isNotBlank()) {
-                            EngineHub.appLog(
-                                "маршрутизация: обход по подсетям требует Android 13+ " +
-                                    "(на этом устройстве весь трафик идёт в туннель)"
-                            )
-                        }
-                        emptyList()
-                    }
-                } else {
-                    emptyList()
-                }
                 synchronized(stateLock) {
                     if (isTearingDown || userStopped) return -1
-                    var appliedExclusions = false
-                    fun buildBuilder(useExclusions: Boolean): Builder {
-                        val builder = Builder()
-                            .setSession(EngineHub.profileName.ifEmpty { "Wisteria" })
-                            .setMtu(opts.optInt("mtu", TUN_MTU))
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
-                        for (key in listOf("inet4", "inet6")) {
-                            val arr = opts.optJSONArray(key) ?: continue
-                            for (i in 0 until arr.length()) {
-                                val cidr = arr.optString(i)
-                                val slash = cidr.lastIndexOf('/')
-                                if (slash <= 0) continue
-                                val addr = cidr.substring(0, slash)
-                                val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
-                                builder.addAddress(addr, bits)
-                            }
+                    val builder = Builder()
+                        .setSession(EngineHub.profileName.ifEmpty { "Wisteria" })
+                        .setMtu(opts.optInt("mtu", TUN_MTU))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
+                    for (key in listOf("inet4", "inet6")) {
+                        val arr = opts.optJSONArray(key) ?: continue
+                        for (i in 0 until arr.length()) {
+                            val cidr = arr.optString(i)
+                            val slash = cidr.lastIndexOf('/')
+                            if (slash <= 0) continue
+                            val addr = cidr.substring(0, slash)
+                            val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
+                            builder.addAddress(addr, bits)
                         }
-                        val routes = opts.optJSONArray("routes")
-                        if (routes != null && routes.length() > 0) {
-                            for (i in 0 until routes.length()) {
-                                val cidr = routes.optString(i)
-                                val slash = cidr.lastIndexOf('/')
-                                if (slash <= 0) continue
-                                val addr = cidr.substring(0, slash)
-                                val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
-                                builder.addRoute(addr, bits)
-                            }
-                        } else {
-                            builder.addRoute("0.0.0.0", 0)
-                        }
-                        // In L4 Wisteria mode, point Android's TUN DNS to 172.19.0.2
-                        // (not 8.8.8.8) so Private DNS Auto probes 172.19.0.2:853,
-                        // gets rejected immediately by sing-box, and falls back to
-                        // plain DNS on :53 intercepted by hijack-dns.
-                        builder.addDnsServer(
-                            if (isWisteriaL4) SingboxLinks.WISTERIA_L4_TUN_DNS else tunDns()
-                        )
-                        applySplitApps(builder)
-                        appliedExclusions = false
-                        if (useExclusions && exclusions.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            for (prefix in exclusions) {
-                                try {
-                                    builder.excludeRoute(prefix)
-                                } catch (e: Exception) {
-                                    android.util.Log.w("WisteriaVpn", "excludeRoute $prefix", e)
-                                }
-                            }
-                            appliedExclusions = true
-                        }
-                        return builder
                     }
-                    val started = System.currentTimeMillis()
-                    val pfd = if (isWisteriaL4 && exclusions.isNotEmpty()) {
-                        establishGuarded(::buildBuilder)
+                    val routes = opts.optJSONArray("routes")
+                    if (routes != null && routes.length() > 0) {
+                        for (i in 0 until routes.length()) {
+                            val cidr = routes.optString(i)
+                            val slash = cidr.lastIndexOf('/')
+                            if (slash <= 0) continue
+                            val addr = cidr.substring(0, slash)
+                            val bits = cidr.substring(slash + 1).toIntOrNull() ?: continue
+                            builder.addRoute(addr, bits)
+                        }
                     } else {
-                        buildBuilder(false).establish()
-                    } ?: return -1
-                    if (isWisteriaL4 && appliedExclusions) {
-                        EngineHub.appLog(
-                            "маршрутизация: ${exclusions.size} подсетей идут напрямую " +
-                                "(${System.currentTimeMillis() - started} мс)"
-                        )
+                        builder.addRoute("0.0.0.0", 0)
                     }
+                    // In L4 Wisteria mode, point Android's TUN DNS to 172.19.0.2
+                    // (not 8.8.8.8) so Private DNS Auto probes 172.19.0.2:853,
+                    // gets rejected immediately by sing-box, and falls back to
+                    // plain DNS on :53 intercepted by hijack-dns.
+                    builder.addDnsServer(
+                        if (isWisteriaL4) SingboxLinks.WISTERIA_L4_TUN_DNS else tunDns()
+                    )
+                    applySplitApps(builder)
+                    val pfd = builder.establish() ?: return -1
                     if (isTearingDown || userStopped) {
                         runCatching { pfd.close() }
                         return -1
@@ -741,13 +707,25 @@ class WisteriaVpnService : VpnService() {
         val customCidrs = settings.optString("wisteria_direct_cidrs")
         val canExclude = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
-        val exclusions: List<android.net.IpPrefix> = if (canExclude) {
+        var exclusions: List<android.net.IpPrefix> = if (canExclude) {
             val out = ArrayList<android.net.IpPrefix>(8000)
             if (bypassRU) out.addAll(RuRoutes.ipv4(this))
             out.addAll(RuRoutes.parseList(customCidrs))
             out
         } else {
             emptyList()
+        }
+        // The full RU list (~8664 prefixes) is too big for the LinkProperties
+        // parcel: ConnectivityService then fails with TransactionTooLargeException
+        // notifying NetworkMonitor and the VPN network never becomes VALIDATED.
+        // L3 has no in-engine bypass, so drop the exclusions instead of
+        // breaking connectivity (L4 carries the bypass in sing-box).
+        if (exclusions.size > MAX_EXCLUDED_ROUTES) {
+            EngineHub.appLog(
+                "маршрутизация: ${exclusions.size} исключений слишком много для Android " +
+                    "($MAX_EXCLUDED_ROUTES) — обход подсетей отключён, иначе сеть не пройдёт валидацию"
+            )
+            exclusions = emptyList()
         }
         if (!canExclude && (bypassRU || customCidrs.isNotBlank())) {
             EngineHub.appLog(
@@ -836,17 +814,37 @@ class WisteriaVpnService : VpnService() {
 
     private fun startWisteriaL4(profile: JSONObject, settings: JSONObject, myEpoch: Long) {
         val name = profile.optString("name").ifEmpty { "Wisteria" }
+        // RU bypass + custom direct CIDRs go into sing-box as an ip_cidr ->
+        // direct rule, not into Builder.excludeRoute (see onOpenTun).
+        val ruDirectIps = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!settings.optBoolean("no_bypass_ru", false)) {
+                ruDirectIps.addAll(RuRoutes.ipv4Cidrs(this))
+            }
+            ruDirectIps.addAll(RuRoutes.cidrStrings(RuRoutes.parseList(settings.optString("wisteria_direct_cidrs"))))
+        } else if (!settings.optBoolean("no_bypass_ru", false) ||
+            settings.optString("wisteria_direct_cidrs").isNotBlank()
+        ) {
+            EngineHub.appLog(
+                "маршрутизация: обход по подсетям требует Android 13+ " +
+                    "(на этом устройстве весь трафик идёт в туннель)"
+            )
+        }
         val boxCfg = try {
             SingboxLinks.buildWisteriaL4Config(
                 name,
                 settings,
                 cachePath = "${filesDir.absolutePath}/cache.db",
                 rulesetPaths = Rulesets.paths(this),
+                ruDirectIps = ruDirectIps,
             )
         } catch (e: Exception) {
             EngineHub.appLog("конфиг L4: ${e.message}")
             abortSession("wisteria", "конфиг L4: ${trimErr(e.message)}")
             return
+        }
+        if (ruDirectIps.isNotEmpty()) {
+            EngineHub.appLog("маршрутизация: ${ruDirectIps.size} подсетей идут напрямую через sing-box")
         }
         synchronized(stateLock) {
             engineIsBox = false
