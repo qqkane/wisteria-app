@@ -190,7 +190,7 @@ func TestTunConfigLegacy(t *testing.T) {
 	// 1.11 and older still accept the legacy address schema; emitting the
 	// typed one there would be just as fatal as the reverse.
 	srv := m["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
-	if srv["address"] != "tcp://8.8.8.8" || srv["detour"] != "proxy" {
+	if srv["address"] != "tcp://1.1.1.1" || srv["detour"] != "proxy" {
 		t.Fatalf("legacy dns server = %v", srv)
 	}
 	if _, has := srv["type"]; has {
@@ -369,7 +369,7 @@ func TestTunConfigModern112Plus(t *testing.T) {
 	if remote == nil {
 		t.Fatal("remote DNS server missing")
 	}
-	if remote["type"] != "tcp" || remote["server"] != "8.8.8.8" || remote["detour"] != "proxy" {
+	if remote["type"] != "tcp" || remote["server"] != "1.1.1.1" || remote["detour"] != "proxy" {
 		t.Fatalf("remote DNS = %v", remote)
 	}
 	if _, has := remote["address"]; has {
@@ -391,7 +391,7 @@ func TestTunConfigUpstreamTCPOnly(t *testing.T) {
 	cases := []struct{ in, wantType, wantServer string }{
 		{"1.1.1.1", "tcp", "1.1.1.1"},
 		{"udp://8.8.8.8", "tcp", "8.8.8.8"},
-		{"", "tcp", "8.8.8.8"},
+		{"", "tcp", "1.1.1.1"},
 		// tls:// already runs over TCP and is left as the user wrote it.
 		{"tls://dns.quad9.net", "tls", "dns.quad9.net"},
 	}

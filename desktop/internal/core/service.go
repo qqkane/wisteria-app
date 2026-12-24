@@ -115,8 +115,9 @@ type Settings struct {
 	ListenAll bool `json:"listen_all"` // bind proxies on 0.0.0.0 instead of 127.0.0.1
 
 	// Routing / DNS (sing-box profiles only)
-	BypassLAN bool   `json:"bypass_lan"` // private ranges go direct
-	RemoteDNS string `json:"remote_dns"` // resolver for the outbound server name, "" = system
+	BypassLAN bool   `json:"bypass_lan"`  // private ranges go direct
+	RemoteDNS string `json:"remote_dns"`  // resolver for the outbound server name, "" = default (tcp://1.1.1.1)
+	NoAutoDNS bool   `json:"no_auto_dns"` // opt-out: zero value keeps automatic DNS failover probing ON
 
 	// Routing for wisteria profiles. The zero value keeps bypass_ru on (RU
 	// domains/networks go direct, same idiom as NoUpdateCheck — old configs
@@ -1343,6 +1344,10 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 	// config it can actually parse.
 	caps := s.singBoxCaps(singbox)
 	newDNS := caps.NewDNSFormat
+	remoteDNS := set.RemoteDNS
+	if !set.NoAutoDNS {
+		remoteDNS = SelectBestRemoteDNS(ctx, set.RemoteDNS, socksAddr, false, s.logf)
+	}
 	conf, err := TunConfig(TunOptions{
 		SocksAddr:       socksAddr,
 		ServerIPs:       ips,
@@ -1353,7 +1358,7 @@ func (s *Service) startTun(sess *session, ctx context.Context, socksAddr string,
 		DirectCIDRs:     directC,
 		BlockDomains:    blockD,
 		BlockCIDRs:      blockC,
-		RemoteDNS:       set.RemoteDNS,
+		RemoteDNS:       remoteDNS,
 		ModernDNS:       caps.ModernActions,
 		NewDNSFormat:    &newDNS,
 		LogLevel:        set.LogLevel,

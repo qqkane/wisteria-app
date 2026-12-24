@@ -1520,10 +1520,23 @@ def parse_route_list(raw: str) -> tuple[list[str], list[str]]:
     return domains, cidrs
 
 
+DEFAULT_REMOTE_DNS = "tcp://1.1.1.1"
+DEFAULT_DNS_HOST = "1.1.1.1"
+DEFAULT_DNS_POOL = (
+    "tcp://1.1.1.1",
+    "tcp://9.9.9.9",
+    "tcp://1.0.0.1",
+    "tcp://149.112.112.112",
+    "tcp://8.8.8.8",
+)
+_DNS_PROBE_DOMAIN = "cloudflare.com"
+_DNS_PROBE_TIMEOUT = 2.0
+
+
 def parse_dns_url(raw: str) -> tuple[str, str, int | None, str]:
     addr = (raw or "").strip()
     if not addr:
-        return "udp", "8.8.8.8", None, ""
+        return "udp", DEFAULT_DNS_HOST, None, ""
     if addr.lower() == "local":
         return "local", "", None, ""
     if "://" in addr:
@@ -1548,18 +1561,266 @@ def parse_dns_url(raw: str) -> tuple[str, str, int | None, str]:
         if port_s.isdigit():
             port = int(port_s)
     if not host:
-        return "udp", "8.8.8.8", None, ""
+        return "udp", DEFAULT_DNS_HOST, None, ""
     return typ, host, port, path
+
+
+def _ensure_tcp_dns(raw: str) -> str:
+    addr = (raw or "").strip()
+    if not addr:
+        return DEFAULT_REMOTE_DNS
+    low = addr.lower()
+    if low.startswith("udp://"):
+        return "tcp://" + addr[len("udp://"):].strip()
+    if low.startswith(("quic://", "h3://")):
+        return DEFAULT_REMOTE_DNS
+    if "://" in addr:
+        return addr
+    return "tcp://" + addr
+
+
+def build_dns_candidates(user_dns: str, tcp_only: bool = False) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        addr = (raw or "").strip()
+        if not addr or addr.lower() == "local":
+            return
+        if tcp_only:
+            addr = _ensure_tcp_dns(addr)
+        key = addr.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(addr)
+
+    _add(user_dns)
+    for c in DEFAULT_DNS_POOL:
+        _add(c)
+    return out
+
+
+def _build_dns_query(domain: str, tx_id: int) -> bytes:
+    import struct
+    pkt = bytearray(struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x0100, 1, 0, 0, 0))
+    for label in domain.strip(".").split("."):
+        b = label.encode("ascii")
+        if not b or len(b) > 63:
+            raise ValueError(f"invalid DNS label {label!r}")
+        pkt.append(len(b))
+        pkt.extend(b)
+    pkt.append(0)
+    pkt.extend(struct.pack("!HH", 1, 1))
+    return bytes(pkt)
+
+
+def _skip_dns_name(msg: bytes, off: int) -> int:
+    for _ in range(128):
+        if off >= len(msg):
+            raise ValueError("truncated DNS name")
+        ln = msg[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xC0) == 0xC0:
+            if off + 1 >= len(msg):
+                raise ValueError("truncated DNS pointer")
+            return off + 2
+        if (ln & 0xC0) != 0:
+            raise ValueError("invalid DNS label length")
+        off += 1 + ln
+    raise ValueError("DNS name too deep")
+
+
+def _validate_dns_a_response(msg: bytes, expect_id: int = 0) -> None:
+    import struct
+    if len(msg) < 12:
+        raise ValueError("short DNS response")
+    tx_id, flags, qd, an = struct.unpack("!HHHH", msg[:8])
+    if expect_id and tx_id != (expect_id & 0xFFFF):
+        raise ValueError("DNS txid mismatch")
+    if (flags & 0x8000) == 0:
+        raise ValueError("not a DNS response")
+    rcode = flags & 0x000F
+    if rcode != 0:
+        raise ValueError(f"DNS rcode={rcode}")
+    if an == 0:
+        raise ValueError("no DNS answers")
+    off = 12
+    for _ in range(qd):
+        off = _skip_dns_name(msg, off) + 4
+        if off > len(msg):
+            raise ValueError("truncated DNS question")
+    for _ in range(an):
+        off = _skip_dns_name(msg, off)
+        if off + 10 > len(msg):
+            raise ValueError("truncated DNS answer header")
+        rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", msg[off:off + 10])
+        off += 10
+        if off + rdlen > len(msg):
+            raise ValueError("truncated DNS rdata")
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            return
+        off += rdlen
+    raise ValueError("no IPv4 A record in DNS response")
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("unexpected EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _dial_socks5_tcp(socks_addr: tuple[str, int], host: str, port: int, timeout: float) -> socket.socket:
+    import ipaddress
+    s = socket.create_connection(socks_addr, timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        greet = _recv_exact(s, 2)
+        if greet != b"\x05\x00":
+            raise OSError(f"socks5 auth rejected: {greet!r}")
+        req = bytearray(b"\x05\x01\x00")
+        try:
+            ip = ipaddress.ip_address(host)
+            req.append(1 if ip.version == 4 else 4)
+            req.extend(ip.packed)
+        except ValueError:
+            hb = host.encode("ascii")
+            req.append(3)
+            req.append(len(hb))
+            req.extend(hb)
+        req.extend(port.to_bytes(2, "big"))
+        s.sendall(bytes(req))
+        hdr = _recv_exact(s, 4)
+        if hdr[0] != 5 or hdr[1] != 0:
+            raise OSError(f"socks5 connect failed: rep={hdr[1]}")
+        atyp = hdr[3]
+        if atyp == 1:
+            _recv_exact(s, 6)
+        elif atyp == 4:
+            _recv_exact(s, 18)
+        elif atyp == 3:
+            ln = _recv_exact(s, 1)[0]
+            _recv_exact(s, ln + 2)
+        else:
+            raise OSError(f"socks5 bad atyp={atyp}")
+        return s
+    except Exception:
+        s.close()
+        raise
+
+
+def _probe_dns_resolver(raw_addr: str, socks_addr: tuple[str, int] | None = None,
+                        domain: str = _DNS_PROBE_DOMAIN, timeout: float = _DNS_PROBE_TIMEOUT) -> None:
+    import base64
+    import random
+    import ssl
+    import struct
+    typ, host, port, path = parse_dns_url(raw_addr)
+    if not port:
+        port = 853 if typ in ("tls", "quic") else (443 if typ in ("https", "h3") else 53)
+    tx_id = random.randint(1, 0xFFFF)
+    query = _build_dns_query(domain, tx_id)
+
+    def _stream_check(sock: socket.socket) -> None:
+        sock.settimeout(timeout)
+        sock.sendall(struct.pack("!H", len(query)) + query)
+        rlen = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        if rlen < 12:
+            raise ValueError(f"invalid DNS frame length {rlen}")
+        _validate_dns_a_response(_recv_exact(sock, rlen), tx_id)
+
+    if typ == "tcp" or (typ == "udp" and socks_addr is not None):
+        sock = _dial_socks5_tcp(socks_addr, host, port, timeout) if socks_addr else socket.create_connection((host, port), timeout=timeout)
+        try:
+            _stream_check(sock)
+        finally:
+            sock.close()
+        return
+    if typ == "tls":
+        raw = _dial_socks5_tcp(socks_addr, host, port, timeout) if socks_addr else socket.create_connection((host, port), timeout=timeout)
+        ctx = ssl.create_default_context()
+        try:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls_sock:
+                _stream_check(tls_sock)
+        finally:
+            raw.close()
+        return
+    if typ == "https":
+        p = path or "/dns-query"
+        b64 = base64.urlsafe_b64encode(query).rstrip(b"=").decode("ascii")
+        req_bytes = (
+            f"GET {p}?dns={b64} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Accept: application/dns-message\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        raw = _dial_socks5_tcp(socks_addr, host, port, timeout) if socks_addr else socket.create_connection((host, port), timeout=timeout)
+        ctx = ssl.create_default_context()
+        try:
+            raw.settimeout(timeout)
+            with ctx.wrap_socket(raw, server_hostname=host) as tls_sock:
+                tls_sock.settimeout(timeout)
+                tls_sock.sendall(req_bytes)
+                data = bytearray()
+                while len(data) < 8192:
+                    chunk = tls_sock.recv(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+        finally:
+            raw.close()
+        head, sep, body = bytes(data).partition(b"\r\n\r\n")
+        if not sep or b" 200 " not in head.split(b"\r\n", 1)[0]:
+            raise ValueError("DoH non-200 response")
+        _validate_dns_a_response(body, tx_id)
+        return
+    if typ == "udp":
+        fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+        s = socket.socket(fam, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(timeout)
+            s.sendto(query, (host, port))
+            resp, _ = s.recvfrom(1500)
+            _validate_dns_a_response(resp, tx_id)
+        finally:
+            s.close()
+        return
+    # quic:// / h3:// lightweight TCP reachability fallback
+    sock = _dial_socks5_tcp(socks_addr, host, port, timeout) if socks_addr else socket.create_connection((host, port), timeout=timeout)
+    sock.close()
+
+
+def select_best_remote_dns(user_dns: str = "", socks_addr: tuple[str, int] | None = None,
+                           tcp_only: bool = False, candidates: list[str] | None = None,
+                           domain: str = _DNS_PROBE_DOMAIN,
+                           timeout: float = _DNS_PROBE_TIMEOUT) -> tuple[str, bool]:
+    """Return (selected_dns, switched_from_primary)."""
+    cands = candidates if candidates is not None else build_dns_candidates(user_dns, tcp_only=tcp_only)
+    if not cands:
+        return DEFAULT_REMOTE_DNS, False
+    for idx, cand in enumerate(cands):
+        try:
+            _probe_dns_resolver(cand, socks_addr=socks_addr, domain=domain, timeout=timeout)
+            return cand, idx > 0
+        except Exception:
+            continue
+    return cands[0], False
 
 
 def _build_dns_server(tag: str, raw_addr: str, detour: str | None = None,
                       new_format: bool = True, tcp_only: bool = False) -> dict:
     typ, host, port, path = parse_dns_url(raw_addr)
     if tcp_only and (typ == "local" or not host):
-        typ, host, port, path = "tcp", "8.8.8.8", None, ""
+        typ, host, port, path = "tcp", DEFAULT_DNS_HOST, None, ""
     elif typ == "local" or not host:
         if detour:
-            typ, host, port, path = "tcp", "8.8.8.8", None, ""
+            typ, host, port, path = "tcp", DEFAULT_DNS_HOST, None, ""
         else:
             return {"type": "local", "tag": tag}
     if tcp_only and typ in ("udp", "quic", "h3"):
@@ -1773,7 +2034,7 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
     if new_dns:
         servers: list[dict] = []
         if unified_tun:
-            eff_dns = remote_dns or "tcp://8.8.8.8"
+            eff_dns = remote_dns or DEFAULT_REMOTE_DNS
             servers.append(_build_dns_server("remote", eff_dns, "proxy", new_format=True))
             servers.append({"type": "local", "tag": "local"})
             route["default_domain_resolver"] = "local"
@@ -1787,7 +2048,7 @@ def singbox_config(p: dict, settings: dict, unified_tun: bool = False) -> dict:
             servers.append({"type": "local", "tag": "local"})
             cfg["dns"] = {"servers": servers}
     elif unified_tun:
-        eff_dns = remote_dns or "tcp://8.8.8.8"
+        eff_dns = remote_dns or DEFAULT_REMOTE_DNS
         cfg["dns"] = {
             "servers": [{"tag": "remote", "address": eff_dns, "detour": "proxy"}],
             "strategy": "ipv4_only",
@@ -2399,7 +2660,7 @@ def tun_config(p: dict, settings: dict, singbox: Path, core_path: Path,
     # upstream. A TCP-only upstream cannot use UDP/QUIC DNS transports.
     remote = _build_dns_server(
         "remote",
-        str(settings.get("remote_dns") or "").strip() or "tcp://8.8.8.8",
+        str(settings.get("remote_dns") or "").strip() or DEFAULT_REMOTE_DNS,
         detour="proxy",
         new_format=True,
         tcp_only=tcp_only,
@@ -2467,7 +2728,25 @@ def start_tun_helper(p: dict, settings: dict, core_path: Path,
         raise RuntimeError(f"TUN: интерфейс {TUN_IFACE} уже существует — "
                            "закрой WisteriaDesktop или другой VPN-клиент")
 
-    conf = tun_config(p, settings, singbox, core_path)
+    eff_settings = settings
+    if not bool(settings.get("no_auto_dns")):
+        lh = listen_host(settings)
+        probe_host = "127.0.0.1" if lh in ("", "0.0.0.0") else lh
+        picked, switched = select_best_remote_dns(
+            str(settings.get("remote_dns") or "").strip(),
+            socks_addr=(probe_host, local_port(settings)),
+            tcp_only=False,
+        )
+        eff_settings = dict(settings)
+        eff_settings["remote_dns"] = picked
+        if switched:
+            try:
+                log_path = RUNTIME / "wisteria-tui-tun.log"
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"[wisteria] DNS failover: switched to {picked}\n")
+            except OSError:
+                pass
+    conf = tun_config(p, eff_settings, singbox, core_path)
     conf_path = RUNTIME / f"tun-{p['id']}.json"
     write_config(conf_path, json.dumps(conf, ensure_ascii=False, indent=2) + "\n")
     log_path = RUNTIME / "wisteria-tui-tun.log"
@@ -3215,6 +3494,7 @@ class UI:
             ("wisteria_preset", "Пресет Wisteria по умолчанию" if ru else "Default Wisteria preset", "enum"),
             ("local_port", "Порт SOCKS/Mixed" if ru else "Local SOCKS port", "int"),
             ("remote_dns", "Удалённый DNS" if ru else "Remote DNS", "str"),
+            ("auto_dns", "Авто-подбор DNS при сбое" if ru else "Auto DNS failover", "bool_inv"),
             ("route_direct", "Напрямую (route_direct)" if ru else "Direct routes", "str"),
             ("route_block", "Блокировать (route_block)" if ru else "Blocked routes", "str"),
             ("quiet_health", "Тихий health [эксп.]" if ru else "Quiet health [exp]", "bool"),
@@ -3224,8 +3504,8 @@ class UI:
 
     def _setting_value_str(self, key: str) -> str:
         s = self.settings
-        if key == "bypass_ru":
-            return "ON" if not s.get("no_bypass_ru") else "OFF"
+        if key in ("bypass_ru", "auto_dns"):
+            return "ON" if not s.get(f"no_{key}") else "OFF"
         if key in ("tun_enabled", "tun_strict_route", "bypass_lan", "quiet_health", "intls_shaping"):
             return "ON" if s.get(key) else "OFF"
         if key == "tun_stack":
@@ -3250,7 +3530,7 @@ class UI:
                 return
             s[key] = not bool(s.get(key))
         elif kind == "bool_inv":
-            s["no_bypass_ru"] = not bool(s.get("no_bypass_ru"))
+            s[f"no_{key}"] = not bool(s.get(f"no_{key}"))
         elif kind == "enum":
             choices = {
                 "tun_stack": ("mixed", "gvisor", "system"),

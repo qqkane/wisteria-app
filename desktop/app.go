@@ -22,7 +22,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const appVersion = "3.1.0"
+const appVersion = "3.1.1"
 
 type App struct {
 	ctx      context.Context
@@ -967,6 +967,7 @@ func (a *App) SaveSettings(s core.Settings) core.Settings {
 			old.BypassLAN != out.BypassLAN ||
 			old.NoBypassRU != out.NoBypassRU ||
 			old.RemoteDNS != out.RemoteDNS ||
+			old.NoAutoDNS != out.NoAutoDNS ||
 			old.LogLevel != out.LogLevel ||
 			old.MemLimitMB != out.MemLimitMB ||
 			old.RouteDirect != out.RouteDirect ||

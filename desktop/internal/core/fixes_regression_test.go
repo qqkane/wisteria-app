@@ -288,8 +288,8 @@ func TestSingBoxUnifiedTunConfig(t *testing.T) {
 		t.Fatalf("dns.strategy = %v, want ipv4_only", m["dns"])
 	}
 	remoteSrv := m["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
-	if remoteSrv["type"] != "tcp" || remoteSrv["server"] != "8.8.8.8" {
-		t.Fatalf("unified tun default remote dns = %v, want tcp://8.8.8.8", remoteSrv)
+	if remoteSrv["type"] != "tcp" || remoteSrv["server"] != "1.1.1.1" {
+		t.Fatalf("unified tun default remote dns = %v, want tcp://1.1.1.1", remoteSrv)
 	}
 	rules := m["route"].(map[string]any)["rules"].([]any)
 	blockIdx, robloxIdx, quicIdx, v6Idx := -1, -1, -1, -1

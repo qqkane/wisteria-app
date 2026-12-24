@@ -79,7 +79,8 @@ const I18N = {
     "sec.wistRouting": "Маршрутизация wisteria",
     "set.bypassRu": "Не проксировать российские сайты",
     "set.bypassRuNote": "цена: сайты из РФ увидят ваш реальный IP, а домены вне встроенного списка (.ru/.su/.рф) резолвятся локально",
-    "set.remoteDns": "Удалённый DNS", "set.remoteDnsNote": "например tcp://8.8.8.8",
+    "set.remoteDns": "Удалённый DNS", "set.remoteDnsNote": "по умолчанию tcp://1.1.1.1",
+    "set.autoDns": "Авто-подбор DNS при сбое", "set.autoDnsNote": "переключается между 1.1.1.1, 9.9.9.9, 1.0.0.1, 149.112.112.112, 8.8.8.8 при таймауте или пустом ответе",
     "set.logLevel": "Уровень логирования",
     "set.memLimit": "Лимит памяти ядра, МБ", "set.memLimitNote": "0 — без лимита",
     "set.checkIpNow": "Проверить IP сейчас",
@@ -223,7 +224,8 @@ const I18N = {
     "sec.wistRouting": "Wisteria routing",
     "set.bypassRu": "Do not proxy Russian sites",
     "set.bypassRuNote": "the price: Russian sites see your real IP, and domains outside the built-in list (.ru/.su/.рф) are resolved locally",
-    "set.remoteDns": "Remote DNS", "set.remoteDnsNote": "e.g. tcp://8.8.8.8",
+    "set.remoteDns": "Remote DNS", "set.remoteDnsNote": "default tcp://1.1.1.1",
+    "set.autoDns": "Auto DNS failover", "set.autoDnsNote": "falls back across 1.1.1.1, 9.9.9.9, 1.0.0.1, 149.112.112.112, 8.8.8.8 on timeout or empty reply",
     "set.logLevel": "Log level",
     "set.memLimit": "Core memory limit, MB", "set.memLimitNote": "0 — unlimited",
     "set.checkIpNow": "Check IP now",
@@ -970,7 +972,9 @@ function renderSettings() {
         <label>${esc(t("set.routeBlock"))}<span class="set-note">${esc(t("set.routeBlockNote"))}</span></label>
         <textarea id="s-route-block" rows="4" placeholder="ads.example.com"></textarea>
         <label>${esc(t("set.remoteDns"))}<span class="set-note">${esc(t("set.remoteDnsNote"))}</span></label>
-        <input id="s-remotedns" type="text" placeholder="tcp://8.8.8.8"/>
+        <input id="s-remotedns" type="text" placeholder="tcp://1.1.1.1"/>
+        <label>${esc(t("set.autoDns"))}<span class="set-note">${esc(t("set.autoDnsNote"))}</span></label>
+        <label class="switch"><input id="s-autodns" type="checkbox"/><span class="slider"></span></label>
         <label>${esc(t("set.logLevel"))}</label>
         <select id="s-loglevel">
           <option value="trace">trace</option><option value="debug">debug</option>
@@ -1571,6 +1575,7 @@ async function fillSettingsForm(s) {
   setc("s-bypasslan", s.bypass_lan);
   setc("s-bypassru", !s.no_bypass_ru); // checkbox states the feature, the flag states the opt-out
   setv("s-remotedns", s.remote_dns || "");
+  setc("s-autodns", !s.no_auto_dns);
   setv("s-loglevel", s.log_level || "warn");
   setv("s-memlimit", s.mem_limit_mb || 0);
   setc("s-tun", s.tun_enabled);
@@ -1644,6 +1649,7 @@ async function saveSettings(silent) {
     bypass_lan: g("s-bypasslan") ? $("s-bypasslan").checked : cur.bypass_lan,
     no_bypass_ru: g("s-bypassru") ? !$("s-bypassru").checked : cur.no_bypass_ru,
     remote_dns: g("s-remotedns") ? $("s-remotedns").value.trim() : cur.remote_dns,
+    no_auto_dns: g("s-autodns") ? !$("s-autodns").checked : cur.no_auto_dns,
     log_level: g("s-loglevel") ? $("s-loglevel").value : cur.log_level,
     mem_limit_mb: g("s-memlimit") ? Math.max(0, num("s-memlimit", 0)) : cur.mem_limit_mb,
     tun_enabled: g("s-tun") ? $("s-tun").checked : cur.tun_enabled,

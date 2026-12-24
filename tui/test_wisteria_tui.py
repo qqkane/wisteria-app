@@ -159,12 +159,12 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
             self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
             self.assertEqual(rules[-1], {"ip_version": 6, "action": "reject"})
 
-            # Default remote_dns (when omitted) must be tcp://8.8.8.8 to work with pre-v3.0 servers.
+            # Default remote_dns (when omitted) must be tcp://1.1.1.1 to work with pre-v3.0 servers.
             settings_def = {k: v for k, v in settings.items() if k != "remote_dns"}
             cfg_def = wmod.tun_config(prof, settings_def, SINGBOX_BIN, sym_core, enable_ipv6=True)
             remote_srv = cfg_def["dns"]["servers"][0]
             self.assertEqual(remote_srv["type"], "tcp")
-            self.assertEqual(remote_srv["server"], "8.8.8.8")
+            self.assertEqual(remote_srv["server"], "1.1.1.1")
             self.assertEqual(cfg_def["dns"]["strategy"], "ipv4_only")
 
             cfg_file = td_p / "tun.json"
@@ -204,7 +204,7 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
         self.assertEqual(cfg["dns"]["final"], "remote")
         self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
         self.assertEqual(cfg["dns"]["servers"][0]["type"], "tcp")
-        self.assertEqual(cfg["dns"]["servers"][0]["server"], "8.8.8.8")
+        self.assertEqual(cfg["dns"]["servers"][0]["server"], "1.1.1.1")
         rules = cfg["route"]["rules"]
         block_idx = next(i for i, r in enumerate(rules) if r.get("domain_suffix") == ["bad.example"])
         roblox_idx = next(
@@ -228,6 +228,66 @@ class TestWisteriaTUICoreFixes(unittest.TestCase):
             self.assertEqual(chk.returncode, 0, chk.stderr + chk.stdout)
         finally:
             os.unlink(tmp_path)
+
+    def test_dns_auto_failover(self):
+        import socket, struct, threading
+
+        def start_mock_tcp_dns(mode: str):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+
+            def serve():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        rlen = struct.unpack("!H", wmod._recv_exact(conn, 2))[0]
+                        q = wmod._recv_exact(conn, rlen)
+                        resp = bytearray(q)
+                        if mode == "nx":
+                            struct.pack_into("!H", resp, 2, 0x8183)
+                            struct.pack_into("!H", resp, 6, 0)
+                        elif mode == "cname_only":
+                            struct.pack_into("!H", resp, 2, 0x8180)
+                            struct.pack_into("!H", resp, 6, 1)
+                            resp.extend(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x03\x01a\x00")
+                        else:
+                            struct.pack_into("!H", resp, 2, 0x8180)
+                            struct.pack_into("!H", resp, 6, 1)
+                            resp.extend(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x01\x01\x01")
+                        conn.sendall(struct.pack("!H", len(resp)) + bytes(resp))
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            return f"tcp://127.0.0.1:{port}", srv, th
+
+        nx_addr, s1, t1 = start_mock_tcp_dns("nx")
+        cn_addr, s2, t2 = start_mock_tcp_dns("cname_only")
+        ok_addr, s3, t3 = start_mock_tcp_dns("ok")
+        try:
+            picked, switched = wmod.select_best_remote_dns(
+                candidates=[nx_addr, cn_addr, ok_addr],
+                timeout=0.5,
+            )
+            self.assertEqual(picked, ok_addr)
+            self.assertTrue(switched)
+        finally:
+            for s, t in ((s1, t1), (s2, t2), (s3, t3)):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                t.join(timeout=1.0)
+
+        cands = wmod.build_dns_candidates("", tcp_only=False)
+        self.assertEqual(cands[0], "tcp://1.1.1.1")
+        self.assertEqual(cands[-1], "tcp://8.8.8.8")
 
     def test_cli_version_and_help(self):
         res = subprocess.run([sys.executable, str(TUI_PATH), "--version"],

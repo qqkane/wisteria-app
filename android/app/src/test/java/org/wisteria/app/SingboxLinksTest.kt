@@ -101,7 +101,7 @@ class SingboxLinksTest {
         assertEquals(SingboxLinks.DNS_REMOTE_TAG, remote.getString("tag"))
         assertEquals("proxy", remote.getString("detour"))
         assertEquals("tcp", remote.getString("type"))
-        assertEquals("8.8.8.8", remote.getString("server"))
+        assertEquals("1.1.1.1", remote.getString("server"))
         assertEquals(SingboxLinks.DNS_DIRECT_TAG, direct.getString("tag"))
         assertFalse("dns-direct must omit detour for sing-box 1.14+", direct.has("detour"))
         assertEquals("1.1.1.1", direct.getString("server"))
@@ -148,7 +148,7 @@ class SingboxLinksTest {
         // same proxied TCP default as an empty value.
         val o = SingboxLinks.parseDnsServer("local", "d", null)
         assertEquals("tcp", o.getString("type"))
-        assertEquals("8.8.8.8", o.getString("server"))
+        assertEquals("1.1.1.1", o.getString("server"))
     }
 
     // ---- generated sing-box config ----
@@ -275,12 +275,12 @@ class SingboxLinksTest {
 
     @Test
     fun parseTunDnsStripsPortAndRejectsNonIpv4() {
-        assertEquals("8.8.8.8", SingboxLinks.parseTunDns(""))
+        assertEquals("1.1.1.1", SingboxLinks.parseTunDns(""))
         assertEquals("1.1.1.1", SingboxLinks.parseTunDns("1.1.1.1:53"))
         assertEquals("1.1.1.1", SingboxLinks.parseTunDns("udp://1.1.1.1:53"))
         assertEquals("9.9.9.9", SingboxLinks.parseTunDns("tcp://9.9.9.9/dns-query"))
-        assertEquals("8.8.8.8", SingboxLinks.parseTunDns("https://dns.google/dns-query"))
-        assertEquals("8.8.8.8", SingboxLinks.parseTunDns("[2606:4700:4700::1111]:53"))
+        assertEquals("1.1.1.1", SingboxLinks.parseTunDns("https://dns.google/dns-query"))
+        assertEquals("1.1.1.1", SingboxLinks.parseTunDns("[2606:4700:4700::1111]:53"))
     }
 
     @Test
@@ -308,14 +308,14 @@ class SingboxLinksTest {
         assertFalse(proxy.getBoolean("udp_over_tcp"))
         assertFalse("literal 127.0.0.1 must not set domain_resolver", proxy.has("domain_resolver"))
 
-        // DNS: tcp://8.8.8.8 default, ipv4_only, independent_cache
+        // DNS: tcp://1.1.1.1 default, ipv4_only, independent_cache
         val dns = c.getJSONObject("dns")
         assertEquals("ipv4_only", dns.getString("strategy"))
         assertTrue(dns.getBoolean("independent_cache"))
         assertEquals(SingboxLinks.DNS_REMOTE_TAG, dns.getString("final"))
         val remoteDns = dns.getJSONArray("servers").getJSONObject(0)
         assertEquals("tcp", remoteDns.getString("type"))
-        assertEquals("8.8.8.8", remoteDns.getString("server"))
+        assertEquals("1.1.1.1", remoteDns.getString("server"))
         assertEquals("proxy", remoteDns.getString("detour"))
 
         // TUN inbound

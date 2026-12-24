@@ -1350,10 +1350,11 @@ class WisteriaBridge(activity: MainActivity) {
                 old.optBoolean("intls_shaping", true) != next.optBoolean("intls_shaping", true) ||
                 old.optString("tls_fingerprint").trim() != next.optString("tls_fingerprint").trim() ||
                 old.optString("remote_dns").trim() != next.optString("remote_dns").trim() ||
+                old.optBoolean("no_auto_dns", false) != next.optBoolean("no_auto_dns", false) ||
                 old.optBoolean("wisteria_l3_tun", false) != next.optBoolean("wisteria_l3_tun", false)
             )
         val boxSettings = listOf(
-            "bypass_lan", "route_direct", "route_block", "remote_dns",
+            "bypass_lan", "route_direct", "route_block", "remote_dns", "no_auto_dns",
             "log_level", "tun_stack", "tun_strict_route",
         )
         val usesBoxPipeline = EngineHub.profileType.isNotEmpty() && (

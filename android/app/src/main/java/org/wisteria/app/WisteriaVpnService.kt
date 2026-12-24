@@ -57,7 +57,7 @@ class WisteriaVpnService : VpnService() {
         private const val TUN_ADDRESS6 = "fdfe:dcba:9876::1"
         private const val TUN_PREFIX6 = 126
         private const val TUN_MTU = 1400
-        private const val DNS = "8.8.8.8"
+        private const val DNS = DnsAuto.DEFAULT_DNS_HOST
 
         /**
          * Cap for `Builder.excludeRoute` prefixes: each one inflates the
@@ -830,6 +830,11 @@ class WisteriaVpnService : VpnService() {
                     "(на этом устройстве весь трафик идёт в туннель)"
             )
         }
+        val directDns = if (!settings.optBoolean("no_auto_dns", false)) {
+            DnsAuto.selectDirectDns(onLog = { EngineHub.appLog(it) })
+        } else {
+            DnsAuto.DEFAULT_DNS_HOST
+        }
         val boxCfg = try {
             SingboxLinks.buildWisteriaL4Config(
                 name,
@@ -837,6 +842,7 @@ class WisteriaVpnService : VpnService() {
                 cachePath = "${filesDir.absolutePath}/cache.db",
                 rulesetPaths = Rulesets.paths(this),
                 ruDirectIps = ruDirectIps,
+                directDns = directDns,
             )
         } catch (e: Exception) {
             EngineHub.appLog("конфиг L4: ${e.message}")
@@ -915,13 +921,20 @@ class WisteriaVpnService : VpnService() {
     private fun startBox(profile: JSONObject, myEpoch: Long) {
         val raw = profile.optString("raw")
         val name = profile.optString("name").ifEmpty { "Wisteria" }
+        val boxSettings = AndroidStore(this).settings()
+        val directDns = if (!boxSettings.optBoolean("no_auto_dns", false)) {
+            DnsAuto.selectDirectDns(onLog = { EngineHub.appLog(it) })
+        } else {
+            DnsAuto.DEFAULT_DNS_HOST
+        }
         val config = try {
             SingboxLinks.buildConfig(
                 raw,
                 name,
-                AndroidStore(this).settings(),
+                boxSettings,
                 cachePath = "${filesDir.absolutePath}/cache.db",
                 rulesetPaths = Rulesets.paths(this),
+                directDns = directDns,
             )
         } catch (e: Exception) {
             EngineHub.appLog("профиль повреждён: ${e.message}")

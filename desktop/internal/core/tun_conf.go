@@ -51,7 +51,7 @@ type TunOptions struct {
 	DirectCIDRs     []string // user list: IPs/CIDRs bypassing the tunnel
 	BlockDomains    []string // user list: blocked domains
 	BlockCIDRs      []string // user list: blocked IPs/CIDRs
-	RemoteDNS       string   // resolver for hijacked DNS, "" = tcp://8.8.8.8 via tunnel
+	RemoteDNS       string   // resolver for hijacked DNS, "" = tcp://1.1.1.1 via tunnel
 	ModernDNS       bool     // sing-box >= 1.11 route actions (kept for existing callers/tests)
 	NewDNSFormat    *bool    // sing-box >= 1.12 typed DNS servers; nil defaults to ModernDNS (keeps legacy tests clean while defaulting modern configs to 1.12+)
 	LogLevel        string
@@ -139,7 +139,7 @@ func TunConfig(o TunOptions) ([]byte, error) {
 	// A TCP-only upstream (the native wisteria core's armon/go-socks5 has
 	// no UDP ASSOCIATE) turns every resolver into a TCP transport: a UDP
 	// DNS server would time out through the SOCKS proxy, not just fall back.
-	remoteDNS := firstNonEmpty(o.RemoteDNS, "tcp://8.8.8.8")
+	remoteDNS := firstNonEmpty(o.RemoteDNS, DefaultRemoteDNS)
 	if o.UpstreamTCPOnly {
 		remoteDNS = ensureTCPDNS(remoteDNS)
 	}
@@ -316,7 +316,7 @@ func TunConfig(o TunOptions) ([]byte, error) {
 func buildSingBoxDNSServer(tag, rawAddr, detour string, newFormat bool) (srv map[string]any, needsLocal bool) {
 	addr := strings.TrimSpace(rawAddr)
 	if addr == "" {
-		addr = "udp://8.8.8.8"
+		addr = "udp://" + DefaultRemoteDNSHost
 	}
 	if !newFormat {
 		srv = map[string]any{"tag": tag, "address": addr}
@@ -332,7 +332,7 @@ func buildSingBoxDNSServer(tag, rawAddr, detour string, newFormat bool) (srv map
 	if err != nil || u.Host == "" {
 		// A malformed resolver must not take the whole tunnel down: fall
 		// back to the same default the empty value uses.
-		srv = map[string]any{"type": "udp", "tag": tag, "server": "8.8.8.8"}
+		srv = map[string]any{"type": "udp", "tag": tag, "server": DefaultRemoteDNSHost}
 		if detour != "" {
 			srv["detour"] = detour
 		}
@@ -388,14 +388,14 @@ func parseDNSURL(addr string) (*url.URL, error) {
 func ensureTCPDNS(rawAddr string) string {
 	addr := strings.TrimSpace(rawAddr)
 	if addr == "" {
-		return "tcp://8.8.8.8"
+		return DefaultRemoteDNS
 	}
 	lower := strings.ToLower(addr)
 	switch {
 	case strings.HasPrefix(lower, "udp://"):
 		return "tcp://" + strings.TrimSpace(addr[len("udp://"):])
 	case strings.HasPrefix(lower, "quic://"), strings.HasPrefix(lower, "h3://"):
-		return "tcp://8.8.8.8"
+		return DefaultRemoteDNS
 	case strings.Contains(addr, "://"):
 		return addr // tcp://, tls:// and https:// already run over TCP
 	default:

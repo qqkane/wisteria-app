@@ -270,6 +270,7 @@ object SingboxLinks {
         settings: JSONObject? = null,
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
+        directDns: String = DnsAuto.DEFAULT_DNS_HOST,
     ): String {
         val outbound = buildOutbound(raw, name)
         return buildConfigWithOutbound(
@@ -279,6 +280,7 @@ object SingboxLinks {
             settings = settings,
             cachePath = cachePath,
             rulesetPaths = rulesetPaths,
+            directDns = directDns,
         )
     }
 
@@ -296,6 +298,7 @@ object SingboxLinks {
          *  exceed the Binder limit, so ConnectivityService never notifies
          *  NetworkMonitor and the VPN network is never validated. */
         ruDirectIps: List<String> = emptyList(),
+        directDns: String = DnsAuto.DEFAULT_DNS_HOST,
     ): String {
         val outbound = JSONObject()
             .put("type", "socks")
@@ -313,6 +316,7 @@ object SingboxLinks {
             cachePath = cachePath,
             rulesetPaths = rulesetPaths,
             extraDirectIps = ruDirectIps,
+            directDns = directDns,
         )
     }
 
@@ -325,6 +329,7 @@ object SingboxLinks {
         cachePath: String? = null,
         rulesetPaths: Map<String, String> = emptyMap(),
         extraDirectIps: List<String> = emptyList(),
+        directDns: String = DnsAuto.DEFAULT_DNS_HOST,
     ): String {
         val s = settings ?: JSONObject()
 
@@ -450,7 +455,7 @@ object SingboxLinks {
             .put(
                 "dns",
                 JSONObject()
-                    .put("servers", dnsServers(s))
+                    .put("servers", dnsServers(s, directDns))
                     .put("final", DNS_REMOTE_TAG)
                     .put("strategy", "ipv4_only")
                     .put("independent_cache", true),
@@ -505,7 +510,7 @@ object SingboxLinks {
      * depends on the tunnel. A single resolver plus `domain_resolver` on the
      * proxy outbound is the classic sing-box DNS loop.
      */
-    internal fun dnsServers(s: JSONObject): JSONArray {
+    internal fun dnsServers(s: JSONObject, directDns: String = DnsAuto.DEFAULT_DNS_HOST): JSONArray {
         val remote = parseDnsServer(s.optString("remote_dns"), DNS_REMOTE_TAG, detour = "proxy")
         // Omit "detour": in sing-box 1.14+, pointing detour at an empty direct
         // outbound fails Start() with "detour to an empty direct outbound makes
@@ -513,7 +518,7 @@ object SingboxLinks {
         val direct = JSONObject()
             .put("type", "udp")
             .put("tag", DNS_DIRECT_TAG)
-            .put("server", "1.1.1.1")
+            .put("server", directDns.ifBlank { DnsAuto.DEFAULT_DNS_HOST })
         return JSONArray().put(remote).put(direct)
     }
 
@@ -526,12 +531,13 @@ object SingboxLinks {
     internal fun parseDnsServer(raw0: String, tag: String = DNS_REMOTE_TAG, detour: String? = null): JSONObject {
         val raw = raw0.trim()
         if (raw.isEmpty() || raw.equals("local", ignoreCase = true)) {
-            // No remote resolver configured: 8.8.8.8 over TCP, proxied (matches
-            // Desktop/TUI and avoids UDP drops / association churn over L4).
+            // No remote resolver configured: 1.1.1.1 over TCP, proxied (matches
+            // Desktop/TUI, avoids UDP drops / association churn over L4, and
+            // avoids Google DNS empty CNAME replies seen on some CDNs from RU).
             return JSONObject()
                 .put("type", "tcp")
                 .put("tag", tag)
-                .put("server", "8.8.8.8")
+                .put("server", DnsAuto.DEFAULT_DNS_HOST)
                 .apply { detour?.let { put("detour", it) } }
         }
         val withScheme = if (raw.contains("://")) raw else "udp://$raw"
@@ -541,7 +547,7 @@ object SingboxLinks {
             "https", "h3", "tls", "tcp", "udp", "quic" -> scheme
             else -> "udp"
         }
-        val host = link?.host?.takeIf { it.isNotEmpty() } ?: "8.8.8.8"
+        val host = link?.host?.takeIf { it.isNotEmpty() } ?: DnsAuto.DEFAULT_DNS_HOST
         val out = JSONObject()
             .put("type", type)
             .put("tag", tag)
@@ -608,7 +614,7 @@ object SingboxLinks {
         return n in 0..(if (v4) 32 else 128)
     }
 
-    internal fun parseTunDns(raw: String, fallback: String = "8.8.8.8"): String {
+    internal fun parseTunDns(raw: String, fallback: String = DnsAuto.DEFAULT_DNS_HOST): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return fallback
         val noScheme = trimmed.substringAfter("://").substringBefore('/').trim()

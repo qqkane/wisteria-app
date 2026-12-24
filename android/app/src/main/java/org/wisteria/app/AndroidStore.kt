@@ -52,7 +52,7 @@ class AndroidStore(private val context: Context) {
                "wisteria_preset":"stealth","quiet_health":false,"intls_shaping":true,
                "intls_shaping_v3_migration":true,"tls_fingerprint":"",
                "split_mode":"off","split_apps":[],
-               "remote_dns":"","log_level":"warn","mem_limit_mb":0,"mp_core":"",
+               "remote_dns":"","no_auto_dns":false,"log_level":"warn","mem_limit_mb":0,"mp_core":"",
                "core_ss":"sing-box","core_vmess":"sing-box","core_vless":"sing-box",
                "core_trojan":"sing-box","xray_core":"","route_direct":"",
                "route_block":"","tun_enabled":false,"tun_stack":"mixed",

@@ -149,7 +149,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 		// and a domain-based proxy server needs a resolver to dial at all.
 		servers := []any{}
 		if o.TunEnabled {
-			remoteDNS := firstNonEmpty(o.RemoteDNS, "tcp://8.8.8.8")
+			remoteDNS := firstNonEmpty(o.RemoteDNS, DefaultRemoteDNS)
 			remote, _ := buildSingBoxDNSServer("remote", remoteDNS, "proxy", true)
 			servers = append(servers, remote, map[string]any{"type": "local", "tag": "local"})
 			route["default_domain_resolver"] = "local"
@@ -166,7 +166,7 @@ func SingBoxConfig(p Profile, o SingBoxOptions) ([]byte, error) {
 			cfg["dns"] = map[string]any{"servers": servers}
 		}
 	} else if o.TunEnabled {
-		remoteDNS := firstNonEmpty(o.RemoteDNS, "tcp://8.8.8.8")
+		remoteDNS := firstNonEmpty(o.RemoteDNS, DefaultRemoteDNS)
 		cfg["dns"] = map[string]any{
 			"servers":  []any{map[string]any{"tag": "remote", "address": remoteDNS, "detour": "proxy"}},
 			"strategy": "ipv4_only",
