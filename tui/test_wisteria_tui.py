@@ -469,7 +469,7 @@ class TestWisteriaTUINavigation(unittest.TestCase):
         return app, scr
 
     def test_version_is_3_0_0(self):
-        self.assertEqual(wmod.TUI_VERSION, "3.1.0-beta.3")
+        self.assertEqual(wmod.TUI_VERSION, "3.1.0")
 
     def test_tab_and_shift_tab_3_zone_cycling(self):
         app, scr = self._make_app(36, 130)
