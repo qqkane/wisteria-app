@@ -68,7 +68,7 @@ HOME = Path.home()
 
 # Bumped with the app release (android versionName / desktop appVersion):
 # `wisteria --version` must answer unambiguously which panel this is.
-TUI_VERSION = "3.1.0-beta.2"
+TUI_VERSION = "3.1.0-beta.3"
 CFG = HOME / ".config" / "wisteria-desktop"
 PROFILES = CFG / "profiles.json"
 SETTINGS = CFG / "settings.json"
